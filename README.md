@@ -1,7 +1,7 @@
 # Overkiz with Atlantic Pass APC Zone Control support (patched copy)
 
 A copy of Home Assistant's `overkiz` integration (base: core commit c5af86d, pyoverkiz 2.3.2) with local changes,
-installed as a custom component so it replaces the built-in one. Manifest version `2026.12.0+local1`.
+installed as a custom component so it replaces the built-in one.
 
 ## What is added
 
@@ -17,11 +17,12 @@ installed as a custom component so it replaces the built-in one. Manifest versio
 The controller rejects a whole batch when one command changes nothing, so the actions send only what differs. The
 Atlantic cloud is strictly rate limited: one batched request per action.
 
-## Private changes (not for upstream)
+## Branches
 
-- `entity.py`: ignores the `available` flag reported for a device.
-- `coordinator.py`: re-login change.
-- `manifest.json`: the `+local1` version.
+- `main`: the Zone Control additions only. Manifest version `2026.12.0+zonecontrol1`.
+- `local-patches`: `main` plus two private changes, version `2026.12.0+local1`:
+  `entity.py` ignores the `available` flag the Cozytouch cloud reports for a device, and `coordinator.py` logs in again
+  with the stored credentials (up to 3 times) before asking for re-authentication.
 
 Parts of the Zone Control work are proposed to Home Assistant core as separate pull requests; this copy carries all of
 it at once and is ahead of them.
@@ -33,6 +34,7 @@ With HACS: add this repository as a custom repository of type "Integration", dow
 the `issue_tracker` key HACS asks for.
 
 By hand: copy `custom_components/overkiz` to `/config/custom_components/overkiz` and restart Home Assistant. Re-apply after an
-update of the upstream integration; `patches/` holds the diffs against the base commit.
+update of the upstream integration; `patches/` holds the Zone Control diff against the base commit. In HACS the
+`local-patches` branch can be chosen as the version to download.
 
 Dashboard cards for it: repository `overkiz-atlantic-zone-control-cards`.

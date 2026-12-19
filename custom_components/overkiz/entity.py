@@ -48,10 +48,6 @@ class OverkizEntity(CoordinatorEntity[OverkizDataUpdateCoordinator]):
         if self.device.identifier.gateway_id in self.coordinator.unreachable_gateways:
             return False
 
-        # Local patch (core issue 174382): Cozytouch marks these devices unavailable in
-        # its API although they work, so ignore device.available.
-        return super().available
-
         if self.device.available:
             return super().available
 

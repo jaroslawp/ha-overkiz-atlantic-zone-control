@@ -58,10 +58,6 @@ from .const import (
 if TYPE_CHECKING:
     from . import OverkizDataConfigEntry
 
-# Local patch: re-login attempts with the stored credentials before asking the
-# user to re-authenticate (Cozytouch sometimes rejects a still-valid session).
-MAX_AUTH_FAILURES = 3
-
 # Events are a discriminated union; each handler narrows to its own subtype.
 EVENT_HANDLERS: Registry[
     str, Callable[[OverkizDataUpdateCoordinator, Any], Coroutine[Any, Any, None]]
@@ -114,7 +110,6 @@ class OverkizDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Device]]):
         }
         self.areas = self._places_to_area(places) if places else None
         self._default_update_interval = UPDATE_INTERVAL
-        self._auth_failures = 0
         self.reload_requested = False
 
         self.is_stateless = all(
@@ -134,9 +129,7 @@ class OverkizDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Device]]):
             NotAuthenticatedError,
             OAuth2TokenRequestReauthError,
         ) as exception:
-            # Local patch: log in again with the stored credentials instead of
-            # asking the user straight away.
-            return await self._relogin_or_reauth(exception)
+            raise ConfigEntryAuthFailed("Invalid authentication.") from exception
         except OAuth2TokenRequestError as exception:
             raise UpdateFailed("Failed to refresh OAuth2 token.") from exception
         except TooManyConcurrentRequestsError as exception:
@@ -193,44 +186,6 @@ class OverkizDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Device]]):
         if not self.executions:
             self.update_interval = self._default_update_interval
 
-        self._auth_failures = 0
-        return self.devices
-
-    async def _relogin_or_reauth(self, exception: Exception) -> dict[str, Device]:
-        """Log in again with the stored credentials (local patch).
-
-        Only raise ConfigEntryAuthFailed (which asks the user for the password)
-        after MAX_AUTH_FAILURES consecutive failed attempts, so a genuinely wrong
-        password cannot get the account banned by repeated logins.
-        """
-        self._auth_failures += 1
-        LOGGER.warning(
-            "Authentication error (%s/%s): %s - logging in again with stored credentials",
-            self._auth_failures,
-            MAX_AUTH_FAILURES,
-            exception,
-        )
-        self.executions = {}
-        try:
-            await self.client.login()
-            self.devices = await self._get_devices()
-        except (
-            BadCredentialsError,
-            NotAuthenticatedError,
-            OAuth2TokenRequestReauthError,
-        ) as err:
-            if self._auth_failures >= MAX_AUTH_FAILURES:
-                raise ConfigEntryAuthFailed("Invalid authentication.") from err
-            raise UpdateFailed(
-                f"Re-login failed ({self._auth_failures}/{MAX_AUTH_FAILURES}), will retry"
-            ) from err
-        except TooManyRequestsError as err:
-            raise UpdateFailed("Too many requests, try again later.") from err
-        except (TimeoutError, ClientConnectorError) as err:
-            raise UpdateFailed("Failed to connect.") from err
-
-        LOGGER.info("Re-login with stored credentials succeeded")
-        self._auth_failures = 0
         return self.devices
 
     async def _get_devices(self) -> dict[str, Device]:
