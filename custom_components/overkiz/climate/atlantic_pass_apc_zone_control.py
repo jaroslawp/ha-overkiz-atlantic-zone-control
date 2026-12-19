@@ -2,6 +2,7 @@
 
 import asyncio
 import re
+from dataclasses import dataclass
 from datetime import datetime, time, timedelta
 from typing import Any, NamedTuple, cast, override
 
@@ -60,11 +61,20 @@ TIME_PROGRAM_UNUSED_PERIOD = {
     OverkizServiceArgument.END.value: "00:00",
 }
 
-# How long a written time program may take to be reported, an execution that
-# failed never reports it
+# How long the device may take to report a time program after the execution that
+# wrote it has ended
 TIME_PROGRAM_REPORT_TIMEOUT = timedelta(seconds=90)
 
 type TimeProgram = dict[str, list[dict[str, str]]]
+
+
+@dataclass
+class TimeProgramChange:
+    """A change of a time program that the device has not reported yet."""
+
+    exec_id: str | None
+    periods: TimeProgram
+    ended_at: datetime | None = None
 
 
 class RequestedState(NamedTuple):
@@ -93,9 +103,7 @@ class AtlanticPassAPCZoneControl(OverkizEntity, ClimateEntity):
         self._hvac_mode_lock = asyncio.Lock()
 
         # The execution that last wrote a time program, by program
-        self._time_program_changes: dict[
-            int, tuple[str | None, TimeProgram, datetime]
-        ] = {}
+        self._time_program_changes: dict[int, TimeProgramChange] = {}
         self._time_program_lock = asyncio.Lock()
 
         self._attr_hvac_modes = [*HVAC_MODE_TO_OVERKIZ]
@@ -154,6 +162,9 @@ class AtlanticPassAPCZoneControl(OverkizEntity, ClimateEntity):
             )
         }
 
+        # Note when the execution of a time program change has ended
+        for program in list(self._time_program_changes):
+            self._get_time_program_change(program)
         super()._handle_coordinator_update()
 
     @override
@@ -380,14 +391,19 @@ class AtlanticPassAPCZoneControl(OverkizEntity, ClimateEntity):
         async with self._time_program_lock:
             # The days that are kept come from the reported state, which does not
             # have the previous change before the device has reported it.
-            if self._is_time_program_change_pending(program):
+            change = self._get_time_program_change(program)
+            if change is not None and (
+                change.ended_at is None
+                or dt_util.utcnow() - change.ended_at < TIME_PROGRAM_REPORT_TIMEOUT
+            ):
                 raise ServiceValidationError(
                     translation_domain=DOMAIN,
                     translation_key="time_program_update_in_progress",
                     translation_placeholders={"program": str(program)},
                 )
 
-            current = self._get_time_program(program)
+            # A change that is still not reported leaves the program unknown
+            current = {} if change is not None else self._get_time_program(program)
             sent: TimeProgram = {}
             for day in TIME_PROGRAM_DAYS:
                 if day in schedule:
@@ -423,26 +439,27 @@ class AtlanticPassAPCZoneControl(OverkizEntity, ClimateEntity):
                     ),
                 ]
             )
-            self._time_program_changes[program] = (exec_id, sent, dt_util.utcnow())
+            self._time_program_changes[program] = TimeProgramChange(exec_id, sent)
 
-    def _is_time_program_change_pending(self, program: int) -> bool:
-        """Return if the last change of a time program is not reported yet."""
+    def _get_time_program_change(self, program: int) -> TimeProgramChange | None:
+        """Return the last change of a time program when it is not reported yet."""
         if (change := self._time_program_changes.get(program)) is None:
-            return False
+            return None
 
-        exec_id, sent, sent_at = change
-        if exec_id in self.coordinator.executions:
-            return True
+        if change.exec_id in self.coordinator.executions:
+            return change
 
-        # The execution has ended, its refresh can still be on its way
+        # A failed execution has changed nothing, the reported program still holds
         if (
-            self._get_time_program(program) != sent
-            and dt_util.utcnow() - sent_at < TIME_PROGRAM_REPORT_TIMEOUT
+            change.exec_id in self.coordinator.failed_executions
+            or self._get_time_program(program) == change.periods
         ):
-            return True
+            del self._time_program_changes[program]
+            return None
 
-        del self._time_program_changes[program]
-        return False
+        if change.ended_at is None:
+            change.ended_at = dt_util.utcnow()
+        return change
 
     @staticmethod
     def _validate_periods(
