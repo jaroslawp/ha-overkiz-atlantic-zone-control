@@ -40,6 +40,8 @@ it at once and is ahead of them.
 
 ## Install
 
+[![Open your Home Assistant instance and open this repository inside the Home Assistant Community Store.](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=jaroslawp&repository=ha-overkiz-atlantic-zone-control&category=integration)
+
 With HACS: add this repository as a custom repository of type "Integration", download it, restart Home Assistant.
 (HACS only works with public repositories.) Compared with the copy this was imported from, `manifest.json` only gained
 the `issue_tracker` key HACS asks for.
