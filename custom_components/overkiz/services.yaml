@@ -1,0 +1,159 @@
+get_time_programs:
+  target:
+    entity:
+      integration: overkiz
+      domain: climate
+set_cover_position_and_tilt:
+  target:
+    entity:
+      integration: overkiz
+      domain: cover
+      supported_features:
+        - - cover.CoverEntityFeature.SET_POSITION
+          - cover.CoverEntityFeature.SET_TILT_POSITION
+  fields:
+    position:
+      required: true
+      selector:
+        number:
+          min: 0
+          max: 100
+          unit_of_measurement: "%"
+    tilt_position:
+      required: true
+      selector:
+        number:
+          min: 0
+          max: 100
+          unit_of_measurement: "%"
+
+set_time_program:
+  target:
+    entity:
+      integration: overkiz
+      domain: climate
+  fields:
+    program:
+      required: true
+      selector:
+        number:
+          min: 1
+          max: 4
+    schedule:
+      required: true
+      example: '{"monday": [{"start": "06:00", "end": "08:00"}, {"start": "17:00", "end": "22:00"}]}'
+      selector:
+        object:
+
+set_active_time_program:
+  target:
+    entity:
+      integration: overkiz
+      domain: climate
+  fields:
+    program:
+      required: true
+      selector:
+        number:
+          min: 1
+          max: 4
+    mode:
+      default: both
+      selector:
+        select:
+          options:
+            - heating
+            - cooling
+            - both
+
+set_zone_temperatures:
+  target:
+    entity:
+      integration: overkiz
+      domain: climate
+  fields:
+    comfort_heating:
+      selector:
+        number: {min: 16, max: 24, step: 0.5}
+    eco_heating:
+      selector:
+        number: {min: 16, max: 24, step: 0.5}
+    comfort_cooling:
+      selector:
+        number: {min: 18, max: 27, step: 0.5}
+    eco_cooling:
+      selector:
+        number: {min: 18, max: 27, step: 0.5}
+
+set_zone_settings:
+  target:
+    entity:
+      integration: overkiz
+      domain: climate
+  fields:
+    program:
+      selector:
+        number: {min: 1, max: 4}
+    comfort_heating:
+      selector:
+        number: {min: 16, max: 24, step: 0.5}
+    eco_heating:
+      selector:
+        number: {min: 16, max: 24, step: 0.5}
+    comfort_cooling:
+      selector:
+        number: {min: 18, max: 27, step: 0.5}
+    eco_cooling:
+      selector:
+        number: {min: 18, max: 27, step: 0.5}
+    derogation_temperature:
+      selector:
+        number: {min: 16, max: 27, step: 0.5}
+    derogation:
+      selector:
+        boolean:
+    heating_on:
+      selector:
+        boolean:
+    cooling_on:
+      selector:
+        boolean:
+
+set_system_mode:
+  target:
+    entity:
+      integration: overkiz
+      domain: climate
+  fields:
+    mode:
+      required: true
+      selector:
+        select:
+          options:
+            - auto
+            - heating
+            - cooling
+            - "off"
+
+set_absence:
+  target:
+    entity:
+      integration: overkiz
+      domain: climate
+  fields:
+    end:
+      required: true
+      selector:
+        datetime:
+    start:
+      selector:
+        datetime:
+    heating_temperature:
+      selector:
+        number: {min: 5, max: 16, step: 0.5}
+
+cancel_absence:
+  target:
+    entity:
+      integration: overkiz
+      domain: climate

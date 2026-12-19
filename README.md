@@ -1,0 +1,34 @@
+# Overkiz with Atlantic Pass APC Zone Control support (patched copy)
+
+A copy of Home Assistant's `overkiz` integration (base: core commit c5af86d, pyoverkiz 2.3.2) with local changes,
+installed as a custom component so it replaces the built-in one. Manifest version `2026.12.0+local1`.
+
+## What is added
+
+- `climate.zone_control`: attributes `time_programs`, `operating_mode`, `zones_number`, `absence_*`, `error_code`,
+  `auto_switch`; HVAC mode set in one execution.
+- Zone climates: active heating / cooling schedule, comfort / eco temperatures, profiles, targets, limits, `derogation`,
+  `heating_on` / `cooling_on`.
+- Per-zone entities: numbers (comfort / eco temperatures), selects (schedule), switches (Heating, Cooling, Temperature
+  override).
+- Actions: `overkiz.get_time_programs`, `overkiz.set_time_program`, `overkiz.set_zone_settings`, `overkiz.set_absence`,
+  `overkiz.cancel_absence`, `overkiz.set_system_mode`, and the older `set_active_time_program` / `set_zone_temperatures`.
+
+The controller rejects a whole batch when one command changes nothing, so the actions send only what differs. The
+Atlantic cloud is strictly rate limited: one batched request per action.
+
+## Private changes (not for upstream)
+
+- `entity.py`: ignores the `available` flag reported for a device.
+- `coordinator.py`: re-login change.
+- `manifest.json`: the `+local1` version.
+
+Parts of the Zone Control work are proposed to Home Assistant core as separate pull requests; this copy carries all of
+it at once and is ahead of them.
+
+## Install
+
+Copy `custom_components/overkiz` to `/config/custom_components/overkiz` and restart Home Assistant. Re-apply after an
+update of the upstream integration; `patches/` holds the diffs against the base commit.
+
+Dashboard cards for it: repository `overkiz-atlantic-zone-control-cards`.

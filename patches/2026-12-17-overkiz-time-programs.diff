@@ -1,0 +1,1382 @@
+diff --git a/config/custom_components/overkiz/climate/atlantic_pass_apc_zone_control.py b/config/custom_components/overkiz/climate/atlantic_pass_apc_zone_control.py
+index 58fd7b8..90e9f41 100644
+--- a/config/custom_components/overkiz/climate/atlantic_pass_apc_zone_control.py
++++ b/config/custom_components/overkiz/climate/atlantic_pass_apc_zone_control.py
+@@ -1,8 +1,12 @@
+ """Support for Atlantic Pass APC Zone Control."""
+ 
+-from typing import cast, override
++import asyncio
++import re
++from datetime import datetime, time
++from typing import Any, NamedTuple, cast, override
+ 
+ from pyoverkiz.enums import OverkizCommand, OverkizCommandParam, OverkizState
++from pyoverkiz.models import Command
+ 
+ from homeassistant.components.climate import (
+     ClimateEntity,
+@@ -10,7 +14,17 @@ from homeassistant.components.climate import (
+     HVACMode,
+ )
+ from homeassistant.const import UnitOfTemperature
++from homeassistant.core import callback
++from homeassistant.exceptions import ServiceValidationError
++from homeassistant.util import dt as dt_util
+ 
++from ..const import (
++    DOMAIN,
++    TIME_PROGRAM_DAYS,
++    TIME_PROGRAM_PERIODS_PER_DAY,
++    TIME_PROGRAM_STATES,
++    OverkizServiceArgument,
++)
+ from ..coordinator import OverkizDataUpdateCoordinator
+ from ..entity import OverkizEntity
+ 
+@@ -23,6 +37,38 @@ OVERKIZ_TO_HVAC_MODE: dict[str, HVACMode] = {
+ 
+ HVAC_MODE_TO_OVERKIZ = {v: k for k, v in OVERKIZ_TO_HVAC_MODE.items()}
+ 
++STATE_TO_COMMAND: dict[OverkizState, OverkizCommand] = {
++    OverkizState.CORE_HEATING_COOLING_AUTO_SWITCH: (
++        OverkizCommand.SET_HEATING_COOLING_AUTO_SWITCH
++    ),
++    OverkizState.IO_PASS_APC_OPERATING_MODE: OverkizCommand.SET_PASS_APC_OPERATING_MODE,
++}
++
++# Local patch: the controller stores 4 weekly time programmes (core:TimeProgram{1-4}State),
++# each with up to 3 windows per day. Expose them and allow rewriting them.
++TIME_PROGRAM_IDS = (1, 2, 3, 4)
++DAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
++WINDOWS_PER_DAY = 3
++_TIME_RE = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$")
++# Local patch: holiday (absence) mode. The controller keeps a start and end date-time and the
++# temperatures used meanwhile; an unset period reads back as 2016-01-01 00:00.
++ABSENCE_HEATING_RANGE = (5.0, 16.0)
++
++# The device always stores three periods per day, unused ones are 00:00-00:00
++TIME_PROGRAM_UNUSED_PERIOD = {
++    OverkizServiceArgument.START.value: "00:00",
++    OverkizServiceArgument.END.value: "00:00",
++}
++
++type TimeProgram = dict[str, list[dict[str, str]]]
++
++
++class RequestedState(NamedTuple):
++    """A value sent to the device and the execution that carries it."""
++
++    value: str
++    exec_id: str
++
+ 
+ class AtlanticPassAPCZoneControl(OverkizEntity, ClimateEntity):
+     """Representation of Atlantic Pass APC Zone Control."""
+@@ -38,6 +84,14 @@ class AtlanticPassAPCZoneControl(OverkizEntity, ClimateEntity):
+         """Init method."""
+         super().__init__(device_url, coordinator)
+ 
++        # Values sent to the device, oldest first, kept while their execution is running
++        self._requested_states: dict[OverkizState, list[RequestedState]] = {}
++        self._hvac_mode_lock = asyncio.Lock()
++
++        # The execution that last wrote a time program, by program
++        self._time_program_executions: dict[int, str] = {}
++        self._time_program_lock = asyncio.Lock()
++
+         self._attr_hvac_modes = [*HVAC_MODE_TO_OVERKIZ]
+ 
+         # Cooling is supported by a separate command
+@@ -78,21 +132,319 @@ class AtlanticPassAPCZoneControl(OverkizEntity, ClimateEntity):
+             )
+         ]
+ 
++    @callback
++    @override
++    def _handle_coordinator_update(self) -> None:
++        """Forget the requested values whose execution has ended."""
++        self._requested_states = {
++            state: running
++            for state, requested in self._requested_states.items()
++            if (
++                running := [
++                    request
++                    for request in requested
++                    if request.exec_id in self.coordinator.executions
++                ]
++            )
++        }
++
++        super()._handle_coordinator_update()
++
+     @override
+     async def async_set_hvac_mode(self, hvac_mode: HVACMode) -> None:
+         """Set new target hvac mode."""
++        requested: dict[OverkizState, str] = {}
+ 
+         if self.is_auto_hvac_mode_available:
+-            await self.executor.async_execute_command(
+-                OverkizCommand.SET_HEATING_COOLING_AUTO_SWITCH,
++            requested[OverkizState.CORE_HEATING_COOLING_AUTO_SWITCH] = (
+                 OverkizCommandParam.ON
+                 if hvac_mode == HVACMode.AUTO
+-                else OverkizCommandParam.OFF,
++                else OverkizCommandParam.OFF
++            )
++
++        if hvac_mode != HVACMode.AUTO:
++            requested[OverkizState.IO_PASS_APC_OPERATING_MODE] = HVAC_MODE_TO_OVERKIZ[
++                hvac_mode
++            ]
++
++        # A later request has to see the values of the one before it
++        async with self._hvac_mode_lock:
++            # The device rejects an execution with a command that changes nothing.
++            # Compare with a value that was just requested, the reported state lags.
++            changed = {
++                state: value
++                for state, value in requested.items()
++                if (
++                    self._requested_states[state][-1].value
++                    if state in self._requested_states
++                    else self.device.states.get_value(state)
++                )
++                != value
++            }
++
++            exec_id = await self.executor.async_execute_commands(
++                [
++                    Command(name=STATE_TO_COMMAND[state], parameters=[value])
++                    for state, value in changed.items()
++                ]
+             )
++            if exec_id is not None:
++                for state, value in changed.items():
++                    self._requested_states.setdefault(state, []).append(
++                        RequestedState(value, exec_id)
++                    )
++
++    # --- Local patch: time programmes -------------------------------------------------
+ 
+-        if hvac_mode == HVACMode.AUTO:
++    def _read_time_program(self, program: int) -> dict[str, list[dict[str, str]]]:
++        """Return a programme as {day: [{start, end}, ...]} (empty windows dropped)."""
++        raw = self.device.states.get_value(f"core:TimeProgram{program}State")
++        result: dict[str, list[dict[str, str]]] = {}
++        for entry in raw or []:
++            for day, windows in entry.items():
++                result[day] = [w for w in windows if w.get("start") != w.get("end")]
++        return result
++
++    @property
++    def extra_state_attributes(self) -> dict[str, Any] | None:
++        """Expose the time programmes."""
++        programs = {
++            str(i): self._read_time_program(i)
++            for i in TIME_PROGRAM_IDS
++            if self.device.states.get_value(f"core:TimeProgram{i}State") is not None
++        }
++        attrs: dict[str, Any] = {"time_programs": programs} if programs else {}
++        for key, state in (
++            ("operating_mode", "io:PassAPCOperatingModeState"),
++            ("zones_number", "core:ZonesNumberState"),
++            ("error_code", "core:ErrorCodeState"),
++            ("auto_switch", "core:HeatingCoolingAutoSwitchState"),
++            ("absence_heating_temperature", "core:AbsenceHeatingTargetTemperatureState"),
++            ("absence_cooling_temperature", "core:AbsenceCoolingTargetTemperatureState"),
++        ):
++            if (value := self.device.states.get_value(state)) is not None:
++                attrs[key] = value
++        start = self._read_absence_date("core:AbsenceStartDateTimeState")
++        end = self._read_absence_date("core:AbsenceEndDateTimeState")
++        attrs["absence_start"] = start.isoformat() if start else None
++        attrs["absence_end"] = end.isoformat() if end else None
++        now = dt_util.now()
++        attrs["absence_active"] = bool(start and end and start <= now < end)
++        attrs["absence_planned"] = bool(start and end and now < start)
++        return attrs or None
++
++    # --- Local patch: holiday (absence) mode -------------------------------------------
++
++    def _read_absence_date(self, state: str) -> datetime | None:
++        """Return an absence date-time as a local datetime (None when unset)."""
++        raw = self.device.states.get_value(state)
++        if not isinstance(raw, dict):
++            return None
++        try:
++            value = datetime(
++                int(raw["year"]), int(raw["month"]), int(raw["day"]),
++                int(raw.get("hour", 0)), int(raw.get("minute", 0)),
++                tzinfo=dt_util.get_default_time_zone(),
++            )
++        except (KeyError, TypeError, ValueError):
++            return None
++        return None if value.year <= 2016 else value
++
++    @staticmethod
++    def _absence_date_parameter(value: datetime) -> dict[str, int]:
++        """Date-time parameter in the format the controller reports it."""
++        value = dt_util.as_local(value)
++        return {
++            "year": value.year,
++            "month": value.month,
++            "day": value.day,
++            "hour": value.hour,
++            "minute": value.minute,
++        }
++
++    async def async_set_absence(
++        self,
++        end: datetime,
++        start: datetime | None = None,
++        heating_temperature: float | None = None,
++    ) -> None:
++        """Plan a holiday period (start defaults to now), in ONE API call."""
++        start = start or dt_util.now()
++        if start.tzinfo is None:
++            start = start.replace(tzinfo=dt_util.get_default_time_zone())
++        if end.tzinfo is None:
++            end = end.replace(tzinfo=dt_util.get_default_time_zone())
++        if end <= start:
++            raise ServiceValidationError("The holiday end must be after its start")
++        # The controller rejects a whole batch (DEVICE_DEFECT) when one command changes
++        # nothing (seen 2026-12-18: holiday temperature 8.0 re-sent as 8.0), so only send
++        # what differs from the current state.
++        def _same(state: str, value: dict[str, int]) -> bool:
++            current = self.device.states.get_value(state)
++            return isinstance(current, dict) and all(
++                int(current.get(k, -1)) == v for k, v in value.items()
++            )
++
++        commands = []
++        start_param = self._absence_date_parameter(start)
++        end_param = self._absence_date_parameter(end)
++        if not _same("core:AbsenceStartDateTimeState", start_param):
++            commands.append(Command(name="setAbsenceStartDateTime", parameters=[start_param]))
++        if not _same("core:AbsenceEndDateTimeState", end_param):
++            commands.append(Command(name="setAbsenceEndDateTime", parameters=[end_param]))
++        if heating_temperature is not None:
++            low, high = ABSENCE_HEATING_RANGE
++            if not low <= heating_temperature <= high:
++                raise ServiceValidationError(
++                    f"Holiday temperature {heating_temperature} is outside {low}-{high}"
++                )
++            current = self.device.states.get_value(
++                "core:AbsenceHeatingTargetTemperatureState"
++            )
++            if current is None or float(current) != float(heating_temperature):
++                commands.append(
++                    Command(
++                        name="setAbsenceHeatingTargetTemperature",
++                        parameters=[float(heating_temperature)],
++                    )
++                )
++        if not commands:
+             return
++        await self.executor.async_execute_commands(commands)
++
++    async def async_cancel_absence(self) -> None:
++        """End or cancel the holiday period (one API call)."""
++        await self.executor.async_execute_commands([Command(name="cancelAbsence", parameters=[])])
++
++    # --- Local patch: system mode in ONE batch with only the commands that change something
++    # (the controller rejects a whole batch when one command is a no-op; the stock
++    # async_set_hvac_mode sends two separate executions and can hit that)
++
++    async def async_set_system_mode(self, mode: str) -> None:
++        """Set the system to auto (heating/cooling switch), heating, cooling or off."""
++        auto = self.device.states.get_value(OverkizState.CORE_HEATING_COOLING_AUTO_SWITCH)
++        op = self.device.states.get_value(OverkizState.IO_PASS_APC_OPERATING_MODE)
++        want_auto = OverkizCommandParam.ON if mode == "auto" else OverkizCommandParam.OFF
++        want_op = {
++            "heating": OverkizCommandParam.HEATING,
++            "cooling": OverkizCommandParam.COOLING,
++            "off": OverkizCommandParam.STOP,
++            # auto from "stop": start in heating, the auto switch takes over
++            "auto": OverkizCommandParam.HEATING if op == OverkizCommandParam.STOP else op,
++        }[mode]
++        commands = []
++        if auto is not None and auto != want_auto:
++            commands.append(Command(name="setHeatingCoolingAutoSwitch", parameters=[want_auto]))
++        if op != want_op:
++            commands.append(Command(name="setPassAPCOperatingMode", parameters=[want_op]))
++        if commands:
++            await self.executor.async_execute_commands(commands)
+ 
+-        await self.executor.async_execute_command(
+-            OverkizCommand.SET_PASS_APC_OPERATING_MODE, HVAC_MODE_TO_OVERKIZ[hvac_mode]
++    # --- Time programmes as on the core branch overkiz-zone-control-time-programs
++
++    def _get_time_program(self, program: int) -> TimeProgram:
++        """Return the comfort periods of a time program per day."""
++        days = cast(
++            list[TimeProgram] | None,
++            self.device.states.get_value(TIME_PROGRAM_STATES[program]),
+         )
++        return {
++            day: [
++                period
++                for period in periods
++                if period[OverkizServiceArgument.START]
++                != period[OverkizServiceArgument.END]
++            ]
++            for entry in days or []
++            for day, periods in entry.items()
++        }
++
++    def get_time_programs(self) -> dict[str, TimeProgram]:
++        """Return the comfort periods of all time programs."""
++        return {
++            str(program): self._get_time_program(program)
++            for program in TIME_PROGRAM_STATES
++        }
++
++    async def async_set_time_program(
++        self, program: int, schedule: dict[str, list[dict[str, time]]]
++    ) -> None:
++        """Set the comfort periods of a time program, days not given are kept."""
++        # A later request has to see the execution of the one before it
++        async with self._time_program_lock:
++            # The days that are kept come from the reported state, which does not
++            # have the change of an execution that is still running.
++            if (
++                self._time_program_executions.get(program)
++                in self.coordinator.executions
++            ):
++                raise ServiceValidationError(
++                    translation_domain=DOMAIN,
++                    translation_key="time_program_update_in_progress",
++                    translation_placeholders={"program": str(program)},
++                )
++
++            current = self._get_time_program(program)
++            days: list[TimeProgram] = []
++            for day in TIME_PROGRAM_DAYS:
++                if day not in schedule:
++                    periods = current.get(day, [])
++                else:
++                    periods = self._validate_periods(day, schedule[day])
++                unused = TIME_PROGRAM_PERIODS_PER_DAY - len(periods)
++                days.append({day: periods + [TIME_PROGRAM_UNUSED_PERIOD] * unused})
++
++            # Refresh in the same execution, the device does not report the change
++            exec_id = await self.executor.async_execute_commands(
++                [
++                    Command(
++                        name=OverkizCommand.SET_TIME_PROGRAM_BY_ID,
++                        parameters=[str(program), days],
++                    ),
++                    Command(
++                        name=OverkizCommand.REFRESH_TIME_PROGRAM_BY_ID,
++                        parameters=[str(program)],
++                    ),
++                ]
++            )
++            if exec_id is not None:
++                self._time_program_executions[program] = exec_id
++
++    @staticmethod
++    def _validate_periods(
++        day: str, periods: list[dict[str, time]]
++    ) -> list[dict[str, str]]:
++        """Return the periods of a day in device format, sorted by start time."""
++        # The device stores hours and minutes only
++        periods = sorted(
++            (
++                {
++                    key: value.replace(second=0, microsecond=0)
++                    for key, value in period.items()
++                }
++                for period in periods
++            ),
++            key=lambda period: period[OverkizServiceArgument.START],
++        )
++        previous_end: time | None = None
++        for period in periods:
++            start = period[OverkizServiceArgument.START]
++            end = period[OverkizServiceArgument.END]
++            if end <= start:
++                raise ServiceValidationError(
++                    translation_domain=DOMAIN,
++                    translation_key="time_program_period_end_before_start",
++                    translation_placeholders={"day": day},
++                )
++            if previous_end is not None and start < previous_end:
++                raise ServiceValidationError(
++                    translation_domain=DOMAIN,
++                    translation_key="time_program_periods_overlap",
++                    translation_placeholders={"day": day},
++                )
++            previous_end = end
++
++        return [
++            {key: value.strftime("%H:%M") for key, value in period.items()}
++            for period in periods
++        ]
+diff --git a/config/custom_components/overkiz/climate/atlantic_pass_apc_zone_control_zone.py b/config/custom_components/overkiz/climate/atlantic_pass_apc_zone_control_zone.py
+index 8c196ba..2923df7 100644
+--- a/config/custom_components/overkiz/climate/atlantic_pass_apc_zone_control_zone.py
++++ b/config/custom_components/overkiz/climate/atlantic_pass_apc_zone_control_zone.py
+@@ -5,6 +5,7 @@ from typing import Any, cast, override
+ 
+ from propcache.api import cached_property
+ from pyoverkiz.enums import OverkizCommand, OverkizCommandParam, OverkizState
++from pyoverkiz.models import Command
+ 
+ from homeassistant.components.climate import (
+     ATTR_TARGET_TEMP_HIGH,
+@@ -15,6 +16,7 @@ from homeassistant.components.climate import (
+     HVACMode,
+ )
+ from homeassistant.const import ATTR_TEMPERATURE, PRECISION_HALVES
++from homeassistant.exceptions import ServiceValidationError
+ 
+ from ..coordinator import OverkizDataUpdateCoordinator
+ from ..executor import OverkizExecutor
+@@ -493,3 +495,191 @@ class AtlanticPassAPCZoneControlZone(AtlanticPassAPCHeatingZone):
+             )
+ 
+         return super().max_temp
++
++    # --- Local patch: time programme of the zone --------------------------------------
++
++    @property
++    def extra_state_attributes(self) -> dict[str, Any] | None:
++        """Expose the time programme (1-4) the zone follows."""
++        attrs: dict[str, Any] = {}
++        for key, state in (
++            ("active_heating_time_program", "core:ActiveHeatingTimeProgramState"),
++            ("active_cooling_time_program", "core:ActiveCoolingTimeProgramState"),
++        ):
++            value = self.device.states.get_value(state)
++            if value is not None:
++                attrs[key] = int(value)
++        for key, state in (
++            ("comfort_heating_temperature", "core:ComfortHeatingTargetTemperatureState"),
++            ("eco_heating_temperature", "core:EcoHeatingTargetTemperatureState"),
++            ("comfort_cooling_temperature", "core:ComfortCoolingTargetTemperatureState"),
++            ("eco_cooling_temperature", "core:EcoCoolingTargetTemperatureState"),
++            ("heating_profile", "io:PassAPCHeatingProfileState"),
++            ("cooling_profile", "io:PassAPCCoolingProfileState"),
++            ("heating_mode", "io:PassAPCHeatingModeState"),
++            ("cooling_mode", "io:PassAPCCoolingModeState"),
++            ("thermal_configuration", "core:ThermalConfigurationState"),
++            ("current_target_temperature", "core:TargetTemperatureState"),
++            ("heating_target_temperature", "core:HeatingTargetTemperatureState"),
++            ("cooling_target_temperature", "core:CoolingTargetTemperatureState"),
++            ("minimum_heating_temperature", "core:MinimumHeatingTargetTemperatureState"),
++            ("maximum_heating_temperature", "core:MaximumHeatingTargetTemperatureState"),
++            ("minimum_cooling_temperature", "core:MinimumCoolingTargetTemperatureState"),
++            ("maximum_cooling_temperature", "core:MaximumCoolingTargetTemperatureState"),
++        ):
++            value = self.device.states.get_value(state)
++            if value is not None:
++                attrs[key] = value
++        # Local patch: zone switched on/off for heating and cooling
++        for key, state in (("heating_on", "core:HeatingOnOffState"), ("cooling_on", "core:CoolingOnOffState")):
++            if (value := self.device.states.get_value(state)) is not None:
++                attrs[key] = value == OverkizCommandParam.ON
++        # Local patch: temporary override (derogation) of the zone's programme
++        if (derogation := self.device.states.get_value("core:DerogationOnOffState")) is not None:
++            attrs["derogation"] = derogation == OverkizCommandParam.ON
++        return attrs or None
++
++    async def async_set_zone_settings(
++        self,
++        program: int | None = None,
++        comfort_heating: float | None = None,
++        eco_heating: float | None = None,
++        comfort_cooling: float | None = None,
++        eco_cooling: float | None = None,
++        derogation_temperature: float | None = None,
++        derogation: bool | None = None,
++        heating_on: bool | None = None,
++        cooling_on: bool | None = None,
++    ) -> None:
++        """Set the zone's programme, comfort / eco temperatures and override in ONE API call.
++
++        derogation_temperature starts (or changes) a temporary override at that temperature, in the
++        controller's current operating mode (heating or cooling); derogation=False ends it.
++        """
++        commands = []
++        if program is not None:
++            if program not in (1, 2, 3, 4):
++                raise ServiceValidationError(f"Unknown time programme {program}")
++            commands.append(
++                Command(name="setActiveHeatingTimeProgram", parameters=[str(program)])
++            )
++            commands.append(
++                Command(name="setActiveCoolingTimeProgram", parameters=[str(program)])
++            )
++        for name, value, low, high in (
++            ("setComfortHeatingTargetTemperature", comfort_heating, 16.0, 24.0),
++            ("setEcoHeatingTargetTemperature", eco_heating, 16.0, 24.0),
++            ("setComfortCoolingTargetTemperature", comfort_cooling, 18.0, 27.0),
++            ("setEcoCoolingTargetTemperature", eco_cooling, 18.0, 27.0),
++        ):
++            if value is None:
++                continue
++            if not low <= value <= high:
++                raise ServiceValidationError(f"{name}: {value} is outside {low}-{high}")
++            commands.append(Command(name=name, parameters=[float(value)]))
++        if derogation_temperature is not None:
++            if self.zone_control_hvac_action == HVACAction.COOLING:
++                name = "setCoolingTargetTemperature"
++                low = cast(float, self.device.states.get_value(
++                    OverkizState.CORE_MINIMUM_COOLING_TARGET_TEMPERATURE) or 18.0)
++                high = cast(float, self.device.states.get_value(
++                    OverkizState.CORE_MAXIMUM_COOLING_TARGET_TEMPERATURE) or 27.0)
++            elif self.zone_control_hvac_action == HVACAction.HEATING:
++                name = "setHeatingTargetTemperature"
++                low = cast(float, self.device.states.get_value(
++                    OverkizState.CORE_MINIMUM_HEATING_TARGET_TEMPERATURE) or 16.0)
++                high = cast(float, self.device.states.get_value(
++                    OverkizState.CORE_MAXIMUM_HEATING_TARGET_TEMPERATURE) or 24.0)
++            else:
++                raise ServiceValidationError(
++                    "An override needs the zone control in heating or cooling mode"
++                )
++            if not low <= derogation_temperature <= high:
++                raise ServiceValidationError(
++                    f"Override {derogation_temperature} is outside {low}-{high}"
++                )
++            # The controller rejects a whole batch (DEVICE_DEFECT) when a command does not
++            # change anything (seen 2026-12-18), so only send what differs.
++            state = (
++                "core:CoolingTargetTemperatureState"
++                if name == "setCoolingTargetTemperature"
++                else "core:HeatingTargetTemperatureState"
++            )
++            derogation_on = (
++                self.device.states.get_value("core:DerogationOnOffState")
++                == OverkizCommandParam.ON
++            )
++            if self.device.states.get_value(state) != float(derogation_temperature):
++                commands.append(
++                    Command(name=name, parameters=[float(derogation_temperature)])
++                )
++            if not derogation_on:
++                commands.append(
++                    Command(
++                        name="setDerogationOnOffState", parameters=[OverkizCommandParam.ON]
++                    )
++                )
++        elif derogation is False and (
++            self.device.states.get_value("core:DerogationOnOffState")
++            == OverkizCommandParam.ON
++        ):
++            commands.append(
++                Command(name="setDerogationOnOffState", parameters=[OverkizCommandParam.OFF])
++            )
++        for wanted, state, name in (
++            (heating_on, "core:HeatingOnOffState", "setHeatingOnOffState"),
++            (cooling_on, "core:CoolingOnOffState", "setCoolingOnOffState"),
++        ):
++            if wanted is None:
++                continue
++            target = OverkizCommandParam.ON if wanted else OverkizCommandParam.OFF
++            if self.device.states.get_value(state) != target:
++                commands.append(Command(name=name, parameters=[target]))
++        if not commands:
++            return
++        commands.append(Command(name="advancedRefresh", parameters=["normal"]))
++        await self.executor.async_execute_commands(commands)
++
++    async def async_set_zone_temperatures(
++        self,
++        comfort_heating: float | None = None,
++        eco_heating: float | None = None,
++        comfort_cooling: float | None = None,
++        eco_cooling: float | None = None,
++    ) -> None:
++        """Set the comfort / eco target temperatures of the zone (one API call)."""
++        commands = []
++        for name, value, low, high in (
++            ("setComfortHeatingTargetTemperature", comfort_heating, 16.0, 24.0),
++            ("setEcoHeatingTargetTemperature", eco_heating, 16.0, 24.0),
++            ("setComfortCoolingTargetTemperature", comfort_cooling, 18.0, 27.0),
++            ("setEcoCoolingTargetTemperature", eco_cooling, 18.0, 27.0),
++        ):
++            if value is None:
++                continue
++            if not low <= value <= high:
++                raise ServiceValidationError(
++                    f"{name}: {value} is outside {low}-{high}"
++                )
++            commands.append(Command(name=name, parameters=[float(value)]))
++        if not commands:
++            return
++        commands.append(Command(name="advancedRefresh", parameters=["normal"]))
++        await self.executor.async_execute_commands(commands)
++
++    async def async_set_active_time_program(
++        self, program: int, mode: str = "both"
++    ) -> None:
++        """Choose the time programme (1-4) the zone follows."""
++        # One API call (the Atlantic cloud is strictly rate limited): set + read back.
++        commands = []
++        if mode in ("heating", "both"):
++            commands.append(
++                Command(name="setActiveHeatingTimeProgram", parameters=[str(program)])
++            )
++        if mode in ("cooling", "both"):
++            commands.append(
++                Command(name="setActiveCoolingTimeProgram", parameters=[str(program)])
++            )
++        commands.append(Command(name="advancedRefresh", parameters=["normal"]))
++        await self.executor.async_execute_commands(commands)
+diff --git a/config/custom_components/overkiz/const.py b/config/custom_components/overkiz/const.py
+index 097694b..0b33a96 100644
+--- a/config/custom_components/overkiz/const.py
++++ b/config/custom_components/overkiz/const.py
+@@ -8,6 +8,7 @@ from typing import Final
+ from pyoverkiz.enums import (
+     MeasuredValueType,
+     OverkizCommandParam,
++    OverkizState,
+     Server,
+     UIClass,
+     UIWidget,
+@@ -200,14 +201,38 @@ OVERKIZ_UNIT_TO_HA: dict[str, str] = {
+ }
+ 
+ 
++TIME_PROGRAM_STATES: dict[int, OverkizState] = {
++    1: OverkizState.CORE_TIME_PROGRAM_1,
++    2: OverkizState.CORE_TIME_PROGRAM_2,
++    3: OverkizState.CORE_TIME_PROGRAM_3,
++    4: OverkizState.CORE_TIME_PROGRAM_4,
++}
++TIME_PROGRAM_DAYS = (
++    "monday",
++    "tuesday",
++    "wednesday",
++    "thursday",
++    "friday",
++    "saturday",
++    "sunday",
++)
++TIME_PROGRAM_PERIODS_PER_DAY = 3
++
++
+ class OverkizService(StrEnum):
+     """Store keys for Overkiz services."""
+ 
++    GET_TIME_PROGRAMS = "get_time_programs"
+     SET_COVER_POSITION_AND_TILT = "set_cover_position_and_tilt"
++    SET_TIME_PROGRAM = "set_time_program"
+ 
+ 
+ class OverkizServiceArgument(StrEnum):
+     """Store keys for Overkiz service arguments."""
+ 
++    END = "end"
+     POSITION = "position"
++    PROGRAM = "program"
++    SCHEDULE = "schedule"
++    START = "start"
+     TILT_POSITION = "tilt_position"
+diff --git a/config/custom_components/overkiz/executor.py b/config/custom_components/overkiz/executor.py
+index 60a4961..a36655b 100644
+--- a/config/custom_components/overkiz/executor.py
++++ b/config/custom_components/overkiz/executor.py
+@@ -48,14 +48,14 @@ class OverkizExecutor:
+             [Command(name=command_name, parameters=parameters)]
+         )
+ 
+-    async def async_execute_commands(self, commands: list[Command]) -> None:
++    async def async_execute_commands(self, commands: list[Command]) -> str | None:
+         """Execute multiple device commands as a single batch execution.
+ 
+         The Overkiz API processes all commands in order within a single action group,
+         which is required when commands depend on each other.
+         """
+         if not commands:
+-            return
++            return None
+ 
+         actions = [Action(device_url=self.device.device_url, commands=commands)]
+ 
+@@ -74,6 +74,7 @@ class OverkizExecutor:
+             raise HomeAssistantError("Failed to connect") from exception
+ 
+         self.coordinator.async_execution_started(exec_id, actions)
++        return exec_id
+ 
+     async def async_cancel_command(
+         self, commands_to_cancel: list[OverkizCommand]
+diff --git a/config/custom_components/overkiz/number.py b/config/custom_components/overkiz/number.py
+index 37e805c..4c3348d 100644
+--- a/config/custom_components/overkiz/number.py
++++ b/config/custom_components/overkiz/number.py
+@@ -219,6 +219,59 @@ NUMBER_DESCRIPTIONS: list[OverkizNumberDescription] = [
+         device_class=NumberDeviceClass.DURATION,
+         native_unit_of_measurement=UnitOfTime.MINUTES,
+     ),
++    # AtlanticPassAPCHeatingAndCoolingZone
++    OverkizNumberDescription(
++        key=OverkizState.CORE_COMFORT_HEATING_TARGET_TEMPERATURE,
++        name="Comfort heating temperature",
++        command=OverkizCommand.SET_COMFORT_HEATING_TARGET_TEMPERATURE,
++        device_class=NumberDeviceClass.TEMPERATURE,
++        native_min_value=16,
++        native_max_value=24,
++        native_step=0.5,
++        native_unit_of_measurement=UnitOfTemperature.CELSIUS,
++        min_value_state_name=OverkizState.CORE_MINIMUM_HEATING_TARGET_TEMPERATURE,
++        max_value_state_name=OverkizState.CORE_MAXIMUM_HEATING_TARGET_TEMPERATURE,
++        entity_category=EntityCategory.CONFIG,
++    ),
++    OverkizNumberDescription(
++        key=OverkizState.CORE_ECO_HEATING_TARGET_TEMPERATURE,
++        name="Eco heating temperature",
++        command=OverkizCommand.SET_ECO_HEATING_TARGET_TEMPERATURE,
++        device_class=NumberDeviceClass.TEMPERATURE,
++        native_min_value=16,
++        native_max_value=24,
++        native_step=0.5,
++        native_unit_of_measurement=UnitOfTemperature.CELSIUS,
++        min_value_state_name=OverkizState.CORE_MINIMUM_HEATING_TARGET_TEMPERATURE,
++        max_value_state_name=OverkizState.CORE_MAXIMUM_HEATING_TARGET_TEMPERATURE,
++        entity_category=EntityCategory.CONFIG,
++    ),
++    OverkizNumberDescription(
++        key=OverkizState.CORE_COMFORT_COOLING_TARGET_TEMPERATURE,
++        name="Comfort cooling temperature",
++        command=OverkizCommand.SET_COMFORT_COOLING_TARGET_TEMPERATURE,
++        device_class=NumberDeviceClass.TEMPERATURE,
++        native_min_value=18,
++        native_max_value=27,
++        native_step=0.5,
++        native_unit_of_measurement=UnitOfTemperature.CELSIUS,
++        min_value_state_name=OverkizState.CORE_MINIMUM_COOLING_TARGET_TEMPERATURE,
++        max_value_state_name=OverkizState.CORE_MAXIMUM_COOLING_TARGET_TEMPERATURE,
++        entity_category=EntityCategory.CONFIG,
++    ),
++    OverkizNumberDescription(
++        key=OverkizState.CORE_ECO_COOLING_TARGET_TEMPERATURE,
++        name="Eco cooling temperature",
++        command=OverkizCommand.SET_ECO_COOLING_TARGET_TEMPERATURE,
++        device_class=NumberDeviceClass.TEMPERATURE,
++        native_min_value=18,
++        native_max_value=27,
++        native_step=0.5,
++        native_unit_of_measurement=UnitOfTemperature.CELSIUS,
++        min_value_state_name=OverkizState.CORE_MINIMUM_COOLING_TARGET_TEMPERATURE,
++        max_value_state_name=OverkizState.CORE_MAXIMUM_COOLING_TARGET_TEMPERATURE,
++        entity_category=EntityCategory.CONFIG,
++    ),
+ ]
+ 
+ SUPPORTED_STATES = {description.key: description for description in NUMBER_DESCRIPTIONS}
+diff --git a/config/custom_components/overkiz/select.py b/config/custom_components/overkiz/select.py
+index 0feb4e9..0fbc771 100644
+--- a/config/custom_components/overkiz/select.py
++++ b/config/custom_components/overkiz/select.py
+@@ -67,6 +67,22 @@ def _select_option_active_zone(
+     return execute_command(OverkizCommand.ALARM_ZONE_ON, option)
+ 
+ 
++def _select_option_active_heating_time_program(
++    option: str, execute_command: Callable[..., Awaitable[None]]
++) -> Awaitable[None]:
++    """Change the time program a zone follows for heating."""
++    return execute_command(OverkizCommand.SET_ACTIVE_HEATING_TIME_PROGRAM, option)
++
++
++def _select_option_active_cooling_time_program(
++    option: str, execute_command: Callable[..., Awaitable[None]]
++) -> Awaitable[None]:
++    """Change the time program a zone follows for cooling."""
++    return execute_command(OverkizCommand.SET_ACTIVE_COOLING_TIME_PROGRAM, option)
++
++
++TIME_PROGRAMS = ["1", "2", "3", "4"]
++
+ SELECT_DESCRIPTIONS: list[OverkizSelectDescription] = [
+     OverkizSelectDescription(
+         key=OverkizState.CORE_OPEN_CLOSED_PEDESTRIAN,
+@@ -117,6 +133,21 @@ SELECT_DESCRIPTIONS: list[OverkizSelectDescription] = [
+         select_option=_select_option_active_zone,
+         translation_key="active_zones",
+     ),
++    # AtlanticPassAPCHeatingAndCoolingZone
++    OverkizSelectDescription(
++        key=OverkizState.CORE_ACTIVE_HEATING_TIME_PROGRAM,
++        name="Heating time program",
++        options=TIME_PROGRAMS,
++        select_option=_select_option_active_heating_time_program,
++        entity_category=EntityCategory.CONFIG,
++    ),
++    OverkizSelectDescription(
++        key=OverkizState.CORE_ACTIVE_COOLING_TIME_PROGRAM,
++        name="Cooling time program",
++        options=TIME_PROGRAMS,
++        select_option=_select_option_active_cooling_time_program,
++        entity_category=EntityCategory.CONFIG,
++    ),
+ ]
+ 
+ SUPPORTED_STATES = {description.key: description for description in SELECT_DESCRIPTIONS}
+diff --git a/config/custom_components/overkiz/services.py b/config/custom_components/overkiz/services.py
+index e7ded92..172ccfd 100644
+--- a/config/custom_components/overkiz/services.py
++++ b/config/custom_components/overkiz/services.py
+@@ -1,17 +1,78 @@
+ """Services for the Overkiz integration."""
+ 
++from typing import TYPE_CHECKING, Any, cast
++
+ import probatio
++from pyoverkiz.enums import UIWidget
+ 
++from homeassistant.components.climate import DOMAIN as CLIMATE_DOMAIN
+ from homeassistant.components.cover import DOMAIN as COVER_DOMAIN, CoverEntityFeature
+-from homeassistant.core import HomeAssistant, callback
+-from homeassistant.helpers import service
++from homeassistant.core import (
++    HomeAssistant,
++    ServiceCall,
++    ServiceResponse,
++    SupportsResponse,
++    callback,
++)
++from homeassistant.exceptions import ServiceValidationError
++from homeassistant.helpers import config_validation as cv, service
++from homeassistant.helpers.entity import Entity
++from homeassistant.util.json import JsonValueType
++
++from .const import (
++    DOMAIN,
++    TIME_PROGRAM_DAYS,
++    TIME_PROGRAM_PERIODS_PER_DAY,
++    TIME_PROGRAM_STATES,
++    OverkizService,
++    OverkizServiceArgument,
++)
++from .entity import OverkizEntity
+ 
+-from .const import DOMAIN, OverkizService, OverkizServiceArgument
++if TYPE_CHECKING:
++    from .climate.atlantic_pass_apc_zone_control import AtlanticPassAPCZoneControl
+ 
+ POSITION_MIN = 0
+ POSITION_MAX = 100
+ 
+ 
++TIME_PROGRAM_PERIOD_SCHEMA: dict[Any, Any] = {
++    probatio.Required(OverkizServiceArgument.START): cv.time,
++    probatio.Required(OverkizServiceArgument.END): cv.time,
++}
++
++
++def _zone_control(entity: Entity) -> AtlanticPassAPCZoneControl:
++    """Return the entity when it is a zone control, the only one with time programs."""
++    if (
++        not isinstance(entity, OverkizEntity)
++        or entity.device.widget != UIWidget.ATLANTIC_PASS_APC_ZONE_CONTROL
++    ):
++        raise ServiceValidationError(
++            translation_domain=DOMAIN,
++            translation_key="time_programs_not_supported",
++            translation_placeholders={"entity_id": entity.entity_id},
++        )
++    return cast("AtlanticPassAPCZoneControl", entity)
++
++
++async def _async_get_time_programs(
++    entity: Entity, call: ServiceCall
++) -> ServiceResponse:
++    """Return the time programs of a zone control."""
++    return {
++        "time_programs": cast(JsonValueType, _zone_control(entity).get_time_programs())
++    }
++
++
++async def _async_set_time_program(entity: Entity, call: ServiceCall) -> None:
++    """Set a time program of a zone control."""
++    await _zone_control(entity).async_set_time_program(
++        call.data[OverkizServiceArgument.PROGRAM],
++        call.data[OverkizServiceArgument.SCHEDULE],
++    )
++
++
+ @callback
+ def async_setup_services(hass: HomeAssistant) -> None:
+     """Set up the services for the Overkiz integration."""
+@@ -33,3 +94,116 @@ def async_setup_services(hass: HomeAssistant) -> None:
+             CoverEntityFeature.SET_POSITION | CoverEntityFeature.SET_TILT_POSITION
+         ],
+     )
++
++    # Time programmes as on the core branch overkiz-zone-control-time-programs
++    service.async_register_platform_entity_service(
++        hass,
++        DOMAIN,
++        OverkizService.GET_TIME_PROGRAMS,
++        entity_domain=CLIMATE_DOMAIN,
++        schema=None,
++        func=_async_get_time_programs,
++        supports_response=SupportsResponse.ONLY,
++    )
++    service.async_register_platform_entity_service(
++        hass,
++        DOMAIN,
++        OverkizService.SET_TIME_PROGRAM,
++        entity_domain=CLIMATE_DOMAIN,
++        schema={
++            probatio.Required(OverkizServiceArgument.PROGRAM): probatio.All(
++                probatio.Coerce(int), probatio.In(TIME_PROGRAM_STATES)
++            ),
++            probatio.Required(OverkizServiceArgument.SCHEDULE): probatio.All(
++                {
++                    probatio.Optional(day): probatio.All(
++                        [TIME_PROGRAM_PERIOD_SCHEMA],
++                        probatio.Length(max=TIME_PROGRAM_PERIODS_PER_DAY),
++                    )
++                    for day in TIME_PROGRAM_DAYS
++                },
++                probatio.Length(min=1),
++            ),
++        },
++        func=_async_set_time_program,
++    )
++    # Local patch: zone settings
++    service.async_register_platform_entity_service(
++        hass,
++        DOMAIN,
++        "set_active_time_program",
++        entity_domain=CLIMATE_DOMAIN,
++        schema={
++            probatio.Required("program"): probatio.All(
++                probatio.Coerce(int), probatio.Range(min=1, max=4)
++            ),
++            probatio.Optional("mode", default="both"): probatio.In(
++                ["heating", "cooling", "both"]
++            ),
++        },
++        func="async_set_active_time_program",
++    )
++    service.async_register_platform_entity_service(
++        hass,
++        DOMAIN,
++        "set_zone_temperatures",
++        entity_domain=CLIMATE_DOMAIN,
++        schema={
++            probatio.Optional("comfort_heating"): probatio.Coerce(float),
++            probatio.Optional("eco_heating"): probatio.Coerce(float),
++            probatio.Optional("comfort_cooling"): probatio.Coerce(float),
++            probatio.Optional("eco_cooling"): probatio.Coerce(float),
++        },
++        func="async_set_zone_temperatures",
++    )
++    service.async_register_platform_entity_service(
++        hass,
++        DOMAIN,
++        "set_zone_settings",
++        entity_domain=CLIMATE_DOMAIN,
++        schema={
++            probatio.Optional("program"): probatio.All(
++                probatio.Coerce(int), probatio.Range(min=1, max=4)
++            ),
++            probatio.Optional("comfort_heating"): probatio.Coerce(float),
++            probatio.Optional("eco_heating"): probatio.Coerce(float),
++            probatio.Optional("comfort_cooling"): probatio.Coerce(float),
++            probatio.Optional("eco_cooling"): probatio.Coerce(float),
++            probatio.Optional("derogation_temperature"): probatio.Coerce(float),
++            probatio.Optional("derogation"): bool,
++            probatio.Optional("heating_on"): bool,
++            probatio.Optional("cooling_on"): bool,
++        },
++        func="async_set_zone_settings",
++    )
++    # Local patch: holiday (absence) mode of the Atlantic Pass APC zone control
++    service.async_register_platform_entity_service(
++        hass,
++        DOMAIN,
++        "set_absence",
++        entity_domain=CLIMATE_DOMAIN,
++        schema={
++            probatio.Required("end"): cv.datetime,
++            probatio.Optional("start"): cv.datetime,
++            probatio.Optional("heating_temperature"): probatio.Coerce(float),
++        },
++        func="async_set_absence",
++    )
++    service.async_register_platform_entity_service(
++        hass,
++        DOMAIN,
++        "set_system_mode",
++        entity_domain=CLIMATE_DOMAIN,
++        schema={
++            probatio.Required("mode"): probatio.In(["auto", "heating", "cooling", "off"]),
++        },
++        func="async_set_system_mode",
++    )
++    service.async_register_platform_entity_service(
++        hass,
++        DOMAIN,
++        "cancel_absence",
++        entity_domain=CLIMATE_DOMAIN,
++        schema={},
++        func="async_cancel_absence",
++    )
+diff --git a/config/custom_components/overkiz/services.yaml b/config/custom_components/overkiz/services.yaml
+index f51b602..b8ff695 100644
+--- a/config/custom_components/overkiz/services.yaml
++++ b/config/custom_components/overkiz/services.yaml
+@@ -1,3 +1,8 @@
++get_time_programs:
++  target:
++    entity:
++      integration: overkiz
++      domain: climate
+ set_cover_position_and_tilt:
+   target:
+     entity:
+@@ -21,3 +26,134 @@ set_cover_position_and_tilt:
+           min: 0
+           max: 100
+           unit_of_measurement: "%"
++
++set_time_program:
++  target:
++    entity:
++      integration: overkiz
++      domain: climate
++  fields:
++    program:
++      required: true
++      selector:
++        number:
++          min: 1
++          max: 4
++    schedule:
++      required: true
++      example: '{"monday": [{"start": "06:00", "end": "08:00"}, {"start": "17:00", "end": "22:00"}]}'
++      selector:
++        object:
++
++set_active_time_program:
++  target:
++    entity:
++      integration: overkiz
++      domain: climate
++  fields:
++    program:
++      required: true
++      selector:
++        number:
++          min: 1
++          max: 4
++    mode:
++      default: both
++      selector:
++        select:
++          options:
++            - heating
++            - cooling
++            - both
++
++set_zone_temperatures:
++  target:
++    entity:
++      integration: overkiz
++      domain: climate
++  fields:
++    comfort_heating:
++      selector:
++        number: {min: 16, max: 24, step: 0.5}
++    eco_heating:
++      selector:
++        number: {min: 16, max: 24, step: 0.5}
++    comfort_cooling:
++      selector:
++        number: {min: 18, max: 27, step: 0.5}
++    eco_cooling:
++      selector:
++        number: {min: 18, max: 27, step: 0.5}
++
++set_zone_settings:
++  target:
++    entity:
++      integration: overkiz
++      domain: climate
++  fields:
++    program:
++      selector:
++        number: {min: 1, max: 4}
++    comfort_heating:
++      selector:
++        number: {min: 16, max: 24, step: 0.5}
++    eco_heating:
++      selector:
++        number: {min: 16, max: 24, step: 0.5}
++    comfort_cooling:
++      selector:
++        number: {min: 18, max: 27, step: 0.5}
++    eco_cooling:
++      selector:
++        number: {min: 18, max: 27, step: 0.5}
++    derogation_temperature:
++      selector:
++        number: {min: 16, max: 27, step: 0.5}
++    derogation:
++      selector:
++        boolean:
++    heating_on:
++      selector:
++        boolean:
++    cooling_on:
++      selector:
++        boolean:
++
++set_system_mode:
++  target:
++    entity:
++      integration: overkiz
++      domain: climate
++  fields:
++    mode:
++      required: true
++      selector:
++        select:
++          options:
++            - auto
++            - heating
++            - cooling
++            - "off"
++
++set_absence:
++  target:
++    entity:
++      integration: overkiz
++      domain: climate
++  fields:
++    end:
++      required: true
++      selector:
++        datetime:
++    start:
++      selector:
++        datetime:
++    heating_temperature:
++      selector:
++        number: {min: 5, max: 16, step: 0.5}
++
++cancel_absence:
++  target:
++    entity:
++      integration: overkiz
++      domain: climate
+diff --git a/config/custom_components/overkiz/switch.py b/config/custom_components/overkiz/switch.py
+index 5c52f82..ff1230c 100644
+--- a/config/custom_components/overkiz/switch.py
++++ b/config/custom_components/overkiz/switch.py
+@@ -2,10 +2,12 @@
+ 
+ from collections.abc import Callable
+ from dataclasses import dataclass
++from datetime import datetime, timedelta
+ from typing import Any, override
+ 
+ from pyoverkiz.enums import OverkizCommand, OverkizCommandParam, OverkizState
+ from pyoverkiz.enums.ui import UIClass, UIWidget
++from pyoverkiz.models import Command
+ from pyoverkiz.types import StateType as OverkizStateType
+ 
+ from homeassistant.components.switch import (
+@@ -14,10 +16,13 @@ from homeassistant.components.switch import (
+     SwitchEntityDescription,
+ )
+ from homeassistant.const import EntityCategory, Platform
+-from homeassistant.core import HomeAssistant
++from homeassistant.core import CALLBACK_TYPE, HomeAssistant
++from homeassistant.exceptions import HomeAssistantError
+ from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
++from homeassistant.helpers.event import async_call_later
+ 
+ from . import OverkizDataConfigEntry
++from .const import IGNORED_OVERKIZ_DEVICES, LOGGER
+ from .entity import OverkizExecutableEntity
+ 
+ 
+@@ -30,6 +35,11 @@ class OverkizSwitchDescription(SwitchEntityDescription):
+     is_on: Callable[[Callable[[str], OverkizStateType]], bool] | None = None
+     turn_on_args: OverkizStateType | list[OverkizStateType] | None = None
+     turn_off_args: OverkizStateType | list[OverkizStateType] | None = None
++    # Limit a description that is looked up by state to devices with this widget
++    widget: UIWidget | None = None
++    # Commands sent a while after the switch command, for states the device does
++    # not report by itself
++    refresh: tuple[OverkizCommand, ...] = ()
+ 
+ 
+ SWITCH_DESCRIPTIONS: list[OverkizSwitchDescription] = [
+@@ -123,6 +133,63 @@ SUPPORTED_DEVICES = {
+     description.key: description for description in SWITCH_DESCRIPTIONS
+ }
+ 
++# The zone does not report its new target temperature and profile by itself, and
++# a refresh returns the previous values until the zone has worked them out again.
++REFRESH_DELAY = timedelta(seconds=60)
++ZONE_REFRESH_COMMANDS = (
++    OverkizCommand.REFRESH_TARGET_TEMPERATURE,
++    OverkizCommand.REFRESH_PASS_APC_HEATING_PROFILE,
++    OverkizCommand.REFRESH_PASS_APC_COOLING_PROFILE,
++)
++
++STATE_SWITCH_DESCRIPTIONS: list[OverkizSwitchDescription] = [
++    # AtlanticPassAPCHeatingAndCoolingZone
++    OverkizSwitchDescription(
++        key=OverkizState.CORE_HEATING_ON_OFF,
++        name="Heating",
++        turn_on=OverkizCommand.SET_HEATING_ON_OFF,
++        turn_on_args=OverkizCommandParam.ON,
++        turn_off=OverkizCommand.SET_HEATING_ON_OFF,
++        turn_off_args=OverkizCommandParam.OFF,
++        is_on=lambda select_state: (
++            select_state(OverkizState.CORE_HEATING_ON_OFF) == OverkizCommandParam.ON
++        ),
++        entity_category=EntityCategory.CONFIG,
++        refresh=ZONE_REFRESH_COMMANDS,
++    ),
++    OverkizSwitchDescription(
++        key=OverkizState.CORE_COOLING_ON_OFF,
++        name="Cooling",
++        turn_on=OverkizCommand.SET_COOLING_ON_OFF,
++        turn_on_args=OverkizCommandParam.ON,
++        turn_off=OverkizCommand.SET_COOLING_ON_OFF,
++        turn_off_args=OverkizCommandParam.OFF,
++        is_on=lambda select_state: (
++            select_state(OverkizState.CORE_COOLING_ON_OFF) == OverkizCommandParam.ON
++        ),
++        entity_category=EntityCategory.CONFIG,
++        refresh=ZONE_REFRESH_COMMANDS,
++    ),
++    OverkizSwitchDescription(
++        key=OverkizState.CORE_DEROGATION_ON_OFF,
++        name="Temperature override",
++        turn_on=OverkizCommand.SET_DEROGATION_ON_OFF_STATE,
++        turn_on_args=OverkizCommandParam.ON,
++        turn_off=OverkizCommand.SET_DEROGATION_ON_OFF_STATE,
++        turn_off_args=OverkizCommandParam.OFF,
++        is_on=lambda select_state: (
++            select_state(OverkizState.CORE_DEROGATION_ON_OFF) == OverkizCommandParam.ON
++        ),
++        # The state also exists on other devices, where the switch is untested
++        widget=UIWidget.ATLANTIC_PASS_APC_HEATING_AND_COOLING_ZONE,
++        refresh=ZONE_REFRESH_COMMANDS,
++    ),
++]
++
++SUPPORTED_STATES = {
++    description.key: description for description in STATE_SWITCH_DESCRIPTIONS
++}
++
+ 
+ PARALLEL_UPDATES = 0
+ 
+@@ -135,7 +202,7 @@ async def async_setup_entry(
+     """Set up the Overkiz switch from a config entry."""
+     data = entry.runtime_data
+ 
+-    async_add_entities(
++    entities = [
+         OverkizSwitch(
+             device.device_url,
+             data.coordinator,
+@@ -146,13 +213,36 @@ async def async_setup_entry(
+             description := SUPPORTED_DEVICES.get(device.widget)
+             or SUPPORTED_DEVICES.get(device.ui_class)
+         )
+-    )
++    ]
++
++    for device in data.coordinator.data.values():
++        if (
++            device.widget in IGNORED_OVERKIZ_DEVICES
++            or device.ui_class in IGNORED_OVERKIZ_DEVICES
++        ):
++            continue
++
++        entities.extend(
++            OverkizSwitch(
++                device.device_url,
++                data.coordinator,
++                description,
++            )
++            for state in device.definition.states
++            if (description := SUPPORTED_STATES.get(state))
++            and description.widget in (None, device.widget)
++            and device.supports_command(description.turn_on)
++            and device.supports_command(description.turn_off)
++        )
++
++    async_add_entities(entities)
+ 
+ 
+ class OverkizSwitch(OverkizExecutableEntity, SwitchEntity):
+     """Representation of an Overkiz Switch."""
+ 
+     entity_description: OverkizSwitchDescription
++    _cancel_refresh: CALLBACK_TYPE | None = None
+ 
+     @property
+     @override
+@@ -166,7 +256,7 @@ class OverkizSwitch(OverkizExecutableEntity, SwitchEntity):
+     @override
+     async def async_turn_on(self, **kwargs: Any) -> None:
+         """Turn the entity on."""
+-        await self.executor.async_execute_command(
++        await self._async_execute(
+             self.entity_description.turn_on,
+             self.entity_description.turn_on_args,
+         )
+@@ -174,7 +264,44 @@ class OverkizSwitch(OverkizExecutableEntity, SwitchEntity):
+     @override
+     async def async_turn_off(self, **kwargs: Any) -> None:
+         """Turn the entity off."""
+-        await self.executor.async_execute_command(
++        await self._async_execute(
+             self.entity_description.turn_off,
+             self.entity_description.turn_off_args,
+         )
++
++    async def _async_execute(
++        self, command: str, args: OverkizStateType | list[OverkizStateType] | None
++    ) -> None:
++        """Send the command and plan the refresh commands of the description."""
++        await self.executor.async_execute_command(command, args)
++
++        if not self.entity_description.refresh:
++            return
++
++        if self._cancel_refresh:
++            self._cancel_refresh()
++        self._cancel_refresh = async_call_later(
++            self.hass, REFRESH_DELAY, self._async_refresh
++        )
++
++    async def _async_refresh(self, _: datetime) -> None:
++        """Ask the device for the states it does not report by itself."""
++        self._cancel_refresh = None
++        try:
++            await self.executor.async_execute_commands(
++                [
++                    Command(name=refresh)
++                    for refresh in self.entity_description.refresh
++                    if self.device.supports_command(refresh)
++                ]
++            )
++        except HomeAssistantError as err:
++            LOGGER.debug("Refresh for %s failed: %s", self.entity_id, err)
++
++    @override
++    async def async_will_remove_from_hass(self) -> None:
++        """Cancel a planned refresh."""
++        if self._cancel_refresh:
++            self._cancel_refresh()
++            self._cancel_refresh = None
++        await super().async_will_remove_from_hass()
