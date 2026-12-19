@@ -38,3 +38,9 @@ update of the upstream integration; `patches/` holds the Zone Control diff again
 `local-patches` branch can be chosen as the version to download.
 
 Dashboard cards for it: repository `overkiz-atlantic-zone-control-cards`.
+
+## Licence
+
+Apache License 2.0, see `LICENSE`. This is a modified copy of the `overkiz` integration of Home Assistant core
+(https://github.com/home-assistant/core, Apache 2.0); the files under `custom_components/overkiz` were changed as
+described above.
