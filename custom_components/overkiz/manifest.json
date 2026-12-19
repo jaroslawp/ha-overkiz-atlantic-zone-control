@@ -13,6 +13,7 @@
     }
   ],
   "documentation": "https://www.home-assistant.io/integrations/overkiz",
+  "issue_tracker": "https://github.com/jaroslawp/ha-overkiz-atlantic-zone-control/issues",
   "integration_type": "hub",
   "iot_class": "local_polling",
   "loggers": ["boto3", "botocore", "pyoverkiz", "s3transfer"],

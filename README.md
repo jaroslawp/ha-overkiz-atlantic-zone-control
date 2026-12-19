@@ -28,7 +28,11 @@ it at once and is ahead of them.
 
 ## Install
 
-Copy `custom_components/overkiz` to `/config/custom_components/overkiz` and restart Home Assistant. Re-apply after an
+With HACS: add this repository as a custom repository of type "Integration", download it, restart Home Assistant.
+(HACS only works with public repositories.) Compared with the copy this was imported from, `manifest.json` only gained
+the `issue_tracker` key HACS asks for.
+
+By hand: copy `custom_components/overkiz` to `/config/custom_components/overkiz` and restart Home Assistant. Re-apply after an
 update of the upstream integration; `patches/` holds the diffs against the base commit.
 
 Dashboard cards for it: repository `overkiz-atlantic-zone-control-cards`.
