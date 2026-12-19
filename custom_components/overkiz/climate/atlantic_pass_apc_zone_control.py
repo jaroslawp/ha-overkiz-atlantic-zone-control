@@ -286,29 +286,38 @@ class AtlanticPassAPCZoneControl(OverkizEntity, ClimateEntity):
         heating_temperature: float | None = None,
     ) -> None:
         """Plan a holiday period (start defaults to now), in ONE API call."""
-        start = start or dt_util.now()
-        if start.tzinfo is None:
-            start = start.replace(tzinfo=dt_util.get_default_time_zone())
-        if end.tzinfo is None:
-            end = end.replace(tzinfo=dt_util.get_default_time_zone())
+        # Dates: the code of the core branch overkiz-zone-control-absence (2026-12-19)
+        start = dt_util.as_local(start) if start else dt_util.now()
+        end = dt_util.as_local(end)
         if end <= start:
             raise ServiceValidationError("The holiday end must be after its start")
-        # The controller rejects a whole batch (DEVICE_DEFECT) when one command changes
-        # nothing (seen 2026-12-18: holiday temperature 8.0 re-sent as 8.0), so only send
-        # what differs from the current state.
-        def _same(state: str, value: dict[str, int]) -> bool:
-            current = self.device.states.get_value(state)
-            return isinstance(current, dict) and all(
-                int(current.get(k, -1)) == v for k, v in value.items()
-            )
 
-        commands = []
-        start_param = self._absence_date_parameter(start)
-        end_param = self._absence_date_parameter(end)
-        if not _same("core:AbsenceStartDateTimeState", start_param):
-            commands.append(Command(name="setAbsenceStartDateTime", parameters=[start_param]))
-        if not _same("core:AbsenceEndDateTimeState", end_param):
-            commands.append(Command(name="setAbsenceEndDateTime", parameters=[end_param]))
+        # The device rejects an execution with a command that changes nothing
+        commands = [
+            Command(name=command, parameters=[date_time])
+            for command, state, value in (
+                (
+                    OverkizCommand.SET_ABSENCE_START_DATE_TIME,
+                    OverkizState.CORE_ABSENCE_START_DATE_TIME,
+                    start,
+                ),
+                (
+                    OverkizCommand.SET_ABSENCE_END_DATE_TIME,
+                    OverkizState.CORE_ABSENCE_END_DATE_TIME,
+                    end,
+                ),
+            )
+            if (
+                date_time := {
+                    "year": value.year,
+                    "month": value.month,
+                    "day": value.day,
+                    "hour": value.hour,
+                    "minute": value.minute,
+                }
+            )
+            != self.device.states.get_value(state)
+        ]
         if heating_temperature is not None:
             low, high = ABSENCE_HEATING_RANGE
             if not low <= heating_temperature <= high:
@@ -331,7 +340,7 @@ class AtlanticPassAPCZoneControl(OverkizEntity, ClimateEntity):
 
     async def async_cancel_absence(self) -> None:
         """End or cancel the holiday period (one API call)."""
-        await self.executor.async_execute_commands([Command(name="cancelAbsence", parameters=[])])
+        await self.executor.async_execute_command(OverkizCommand.CANCEL_ABSENCE)
 
     # --- Local patch: system mode in ONE batch with only the commands that change something
     # (the controller rejects a whole batch when one command is a no-op; the stock
