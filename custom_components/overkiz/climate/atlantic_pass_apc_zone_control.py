@@ -7,7 +7,7 @@ from datetime import datetime, time, timedelta
 from typing import Any, NamedTuple, cast, override
 
 from pyoverkiz.enums import OverkizCommand, OverkizCommandParam, OverkizState
-from pyoverkiz.models import Command
+from pyoverkiz.models import Command, State
 
 from homeassistant.components.climate import (
     ClimateEntity,
@@ -68,6 +68,21 @@ TIME_PROGRAM_REPORT_TIMEOUT = timedelta(seconds=90)
 type TimeProgram = dict[str, list[dict[str, str]]]
 
 
+# How long the device may take to report the absence dates after the execution
+# that changed them has ended
+ABSENCE_REPORT_TIMEOUT = timedelta(seconds=90)
+
+
+@dataclass
+class AbsenceChange:
+    """A change of the absence that the device has not reported yet."""
+
+    exec_id: str | None
+    # The changed states as they were when the change was sent
+    states: dict[OverkizState, State | None]
+    ended_at: datetime | None = None
+
+
 @dataclass
 class TimeProgramChange:
     """A change of a time program that the device has not reported yet."""
@@ -104,6 +119,9 @@ class AtlanticPassAPCZoneControl(OverkizEntity, ClimateEntity):
 
         # The execution that last wrote a time program, by program
         self._time_program_changes: dict[int, TimeProgramChange] = {}
+        # The last change of the absence, until the device has reported it
+        self._absence_change: AbsenceChange | None = None
+        self._absence_lock = asyncio.Lock()
         self._time_program_lock = asyncio.Lock()
 
         self._attr_hvac_modes = [*HVAC_MODE_TO_OVERKIZ]
@@ -162,7 +180,8 @@ class AtlanticPassAPCZoneControl(OverkizEntity, ClimateEntity):
             )
         }
 
-        # Note when the execution of a time program change has ended
+        # Note when the execution of an absence or time program change has ended
+        self._is_absence_change_pending()
         for program in list(self._time_program_changes):
             self._get_time_program_change(program)
         super()._handle_coordinator_update()
@@ -286,61 +305,120 @@ class AtlanticPassAPCZoneControl(OverkizEntity, ClimateEntity):
         heating_temperature: float | None = None,
     ) -> None:
         """Plan a holiday period (start defaults to now), in ONE API call."""
-        # Dates: the code of the core branch overkiz-zone-control-absence (2026-12-19)
-        start = dt_util.as_local(start) if start else dt_util.now()
-        end = dt_util.as_local(end)
+        # Dates, pending check and cancel: the code of the core branch
+        # overkiz-zone-control-absence (2026-12-19); the temperature is local.
+        # The device stores hours and minutes only
+        start = (dt_util.as_local(start) if start else dt_util.now()).replace(
+            second=0, microsecond=0
+        )
+        end = dt_util.as_local(end).replace(second=0, microsecond=0)
         if end <= start:
             raise ServiceValidationError("The holiday end must be after its start")
-
-        # The device rejects an execution with a command that changes nothing
-        commands = [
-            Command(name=command, parameters=[date_time])
-            for command, state, value in (
-                (
-                    OverkizCommand.SET_ABSENCE_START_DATE_TIME,
-                    OverkizState.CORE_ABSENCE_START_DATE_TIME,
-                    start,
-                ),
-                (
-                    OverkizCommand.SET_ABSENCE_END_DATE_TIME,
-                    OverkizState.CORE_ABSENCE_END_DATE_TIME,
-                    end,
-                ),
-            )
-            if (
-                date_time := {
-                    "year": value.year,
-                    "month": value.month,
-                    "day": value.day,
-                    "hour": value.hour,
-                    "minute": value.minute,
-                }
-            )
-            != self.device.states.get_value(state)
-        ]
         if heating_temperature is not None:
             low, high = ABSENCE_HEATING_RANGE
             if not low <= heating_temperature <= high:
                 raise ServiceValidationError(
                     f"Holiday temperature {heating_temperature} is outside {low}-{high}"
                 )
-            current = self.device.states.get_value(
-                "core:AbsenceHeatingTargetTemperatureState"
-            )
-            if current is None or float(current) != float(heating_temperature):
-                commands.append(
-                    Command(
+
+        # A later request has to see the execution of the one before it
+        async with self._absence_lock:
+            self._raise_if_absence_change_pending()
+
+            # The device rejects an execution with a command that changes nothing
+            changes = {
+                state: Command(name=command, parameters=[date_time])
+                for command, state, value in (
+                    (
+                        OverkizCommand.SET_ABSENCE_START_DATE_TIME,
+                        OverkizState.CORE_ABSENCE_START_DATE_TIME,
+                        start,
+                    ),
+                    (
+                        OverkizCommand.SET_ABSENCE_END_DATE_TIME,
+                        OverkizState.CORE_ABSENCE_END_DATE_TIME,
+                        end,
+                    ),
+                )
+                if (
+                    date_time := {
+                        "year": value.year,
+                        "month": value.month,
+                        "day": value.day,
+                        "hour": value.hour,
+                        "minute": value.minute,
+                    }
+                )
+                != self.device.states.get_value(state)
+            }
+            if heating_temperature is not None:
+                current = self.device.states.get_value(
+                    "core:AbsenceHeatingTargetTemperatureState"
+                )
+                if current is None or float(current) != float(heating_temperature):
+                    changes["core:AbsenceHeatingTargetTemperatureState"] = Command(
                         name="setAbsenceHeatingTargetTemperature",
                         parameters=[float(heating_temperature)],
                     )
-                )
-        if not commands:
-            return
-        await self.executor.async_execute_commands(commands)
+            await self._async_change_absence(changes)
 
     async def async_cancel_absence(self) -> None:
         """End or cancel the holiday period (one API call)."""
-        await self.executor.async_execute_command(OverkizCommand.CANCEL_ABSENCE)
+        async with self._absence_lock:
+            self._raise_if_absence_change_pending()
+            await self._async_change_absence(
+                {
+                    OverkizState.CORE_ABSENCE_START_DATE_TIME: Command(
+                        name=OverkizCommand.CANCEL_ABSENCE, parameters=[]
+                    )
+                }
+            )
+
+    async def _async_change_absence(self, changes: dict[OverkizState, Command]) -> None:
+        """Send the commands and remember the states that they change."""
+        if not changes:
+            return
+
+        states = {state: self.device.states.get(state) for state in changes}
+        exec_id = await self.executor.async_execute_commands([*changes.values()])
+        self._absence_change = AbsenceChange(exec_id, states)
+
+    def _is_absence_change_pending(self) -> bool:
+        """Return if the last change of the absence is not reported yet."""
+        if (change := self._absence_change) is None:
+            return False
+
+        if change.exec_id in self.coordinator.executions:
+            return True
+
+        if change.ended_at is None:
+            change.ended_at = dt_util.utcnow()
+
+        # A failed execution is not waited for, as it may report nothing. Every
+        # report replaces the state.
+        if (
+            change.exec_id in self.coordinator.failed_executions
+            or all(
+                self.device.states.get(state) is not reported
+                for state, reported in change.states.items()
+            )
+            or dt_util.utcnow() - change.ended_at >= ABSENCE_REPORT_TIMEOUT
+        ):
+            self._absence_change = None
+            return False
+
+        return True
+
+    def _raise_if_absence_change_pending(self) -> None:
+        """Refuse a change of the absence that would use outdated dates."""
+        # Only the dates that differ from the reported ones are sent, and these do
+        # not have the previous change before the device has reported it.
+        if self._is_absence_change_pending():
+            raise ServiceValidationError(
+                "The holiday is still being changed, try again when that is done",
+                translation_domain=DOMAIN,
+                translation_key="absence_update_in_progress",
+            )
 
     # --- Local patch: system mode in ONE batch with only the commands that change something
     # (the controller rejects a whole batch when one command is a no-op; the stock
