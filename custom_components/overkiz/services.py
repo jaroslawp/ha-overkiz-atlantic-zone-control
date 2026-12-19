@@ -195,7 +195,9 @@ def async_setup_services(hass: HomeAssistant) -> None:
         "set_system_mode",
         entity_domain=CLIMATE_DOMAIN,
         schema={
-            probatio.Required("mode"): probatio.In(["auto", "heating", "cooling", "off"]),
+            probatio.Required("mode"): probatio.In(
+                ["auto", "heating", "cooling", "drying", "off"]
+            ),
         },
         func="async_set_system_mode",
     )

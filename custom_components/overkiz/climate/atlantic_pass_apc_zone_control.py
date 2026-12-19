@@ -15,12 +15,14 @@ from homeassistant.components.climate import (
     HVACMode,
 )
 from homeassistant.const import UnitOfTemperature
-from homeassistant.core import callback
-from homeassistant.exceptions import ServiceValidationError
+from homeassistant.core import CALLBACK_TYPE, callback
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
+from homeassistant.helpers.event import async_call_later
 from homeassistant.util import dt as dt_util
 
 from ..const import (
     DOMAIN,
+    LOGGER,
     TIME_PROGRAM_DAYS,
     TIME_PROGRAM_PERIODS_PER_DAY,
     TIME_PROGRAM_STATES,
@@ -44,6 +46,14 @@ STATE_TO_COMMAND: dict[OverkizState, OverkizCommand] = {
     ),
     OverkizState.IO_PASS_APC_OPERATING_MODE: OverkizCommand.SET_PASS_APC_OPERATING_MODE,
 }
+
+# Local patch: sent once after a system mode change, see _plan_zones_refresh
+ZONES_REFRESH_DELAY = timedelta(seconds=60)
+ZONES_REFRESH_COMMANDS = (
+    "refreshZonesTargetTemperature",
+    "refreshZonesPassAPCHeatingProfile",
+    "refreshZonesPassAPCCoolingProfile",
+)
 
 # Local patch: the controller stores 4 weekly time programmes (core:TimeProgram{1-4}State),
 # each with up to 3 windows per day. Expose them and allow rewriting them.
@@ -123,6 +133,9 @@ class AtlanticPassAPCZoneControl(OverkizEntity, ClimateEntity):
         self._absence_change: AbsenceChange | None = None
         self._absence_lock = asyncio.Lock()
         self._time_program_lock = asyncio.Lock()
+
+        # Local patch: the refresh of the zones planned after a system mode change
+        self._cancel_zones_refresh: CALLBACK_TYPE | None = None
 
         self._attr_hvac_modes = [*HVAC_MODE_TO_OVERKIZ]
 
@@ -229,6 +242,43 @@ class AtlanticPassAPCZoneControl(OverkizEntity, ClimateEntity):
                     self._requested_states.setdefault(state, []).append(
                         RequestedState(value, exec_id)
                     )
+                self._plan_zones_refresh()
+
+    # --- Local patch: after a system mode change the zones report their target late
+    # or not at all (seen 2026-12-19: 100 s after "drying" the zones reported their
+    # cooling targets, 30 s after the system was back in heating, and kept them).
+    # Ask for them once, ZONES_REFRESH_DELAY after the last mode change.
+
+    def _plan_zones_refresh(self) -> None:
+        """Plan one refresh of what the zones report, after the last mode change."""
+        if self._cancel_zones_refresh:
+            self._cancel_zones_refresh()
+        self._cancel_zones_refresh = async_call_later(
+            self.hass, ZONES_REFRESH_DELAY, self._async_refresh_zones
+        )
+
+    async def _async_refresh_zones(self, _: datetime) -> None:
+        """Ask the zone control for the targets and profiles of its zones."""
+        self._cancel_zones_refresh = None
+        commands = [
+            Command(name=name)
+            for name in ZONES_REFRESH_COMMANDS
+            if self.device.supports_command(name)
+        ]
+        if not commands:
+            return
+        try:
+            await self.executor.async_execute_commands(commands)
+        except HomeAssistantError as err:
+            LOGGER.debug("Refresh of the zones of %s failed: %s", self.entity_id, err)
+
+    @override
+    async def async_will_remove_from_hass(self) -> None:
+        """Cancel a planned refresh of the zones."""
+        if self._cancel_zones_refresh:
+            self._cancel_zones_refresh()
+            self._cancel_zones_refresh = None
+        await super().async_will_remove_from_hass()
 
     # --- Local patch: time programmes -------------------------------------------------
 
@@ -426,16 +476,21 @@ class AtlanticPassAPCZoneControl(OverkizEntity, ClimateEntity):
     # async_set_hvac_mode sends two separate executions and can hit that)
 
     async def async_set_system_mode(self, mode: str) -> None:
-        """Set the system to auto (heating/cooling switch), heating, cooling or off."""
+        """Set the system to auto (heating/cooling switch), heating, cooling, drying or off."""
         auto = self.device.states.get_value(OverkizState.CORE_HEATING_COOLING_AUTO_SWITCH)
         op = self.device.states.get_value(OverkizState.IO_PASS_APC_OPERATING_MODE)
         want_auto = OverkizCommandParam.ON if mode == "auto" else OverkizCommandParam.OFF
         want_op = {
             "heating": OverkizCommandParam.HEATING,
             "cooling": OverkizCommandParam.COOLING,
+            "drying": OverkizCommandParam.DRYING,
             "off": OverkizCommandParam.STOP,
-            # auto from "stop": start in heating, the auto switch takes over
-            "auto": OverkizCommandParam.HEATING if op == OverkizCommandParam.STOP else op,
+            # auto from "stop" or "drying": start in heating, the auto switch takes over
+            "auto": (
+                OverkizCommandParam.HEATING
+                if op in (OverkizCommandParam.STOP, OverkizCommandParam.DRYING)
+                else op
+            ),
         }[mode]
         commands = []
         if auto is not None and auto != want_auto:
@@ -444,6 +499,7 @@ class AtlanticPassAPCZoneControl(OverkizEntity, ClimateEntity):
             commands.append(Command(name="setPassAPCOperatingMode", parameters=[want_op]))
         if commands:
             await self.executor.async_execute_commands(commands)
+            self._plan_zones_refresh()
 
     # --- Time programmes as on the core branch overkiz-zone-control-time-programs
 
