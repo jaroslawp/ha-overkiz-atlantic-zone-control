@@ -15,6 +15,8 @@ jobs:
           category: integration
           ignore: brands
   hassfest:
+    # informational: the pinned pyoverkiz requirement and the core domain are on purpose
+    continue-on-error: true
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

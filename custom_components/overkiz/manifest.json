@@ -12,13 +12,13 @@
       "macaddress": "F8811A*"
     }
   ],
-  "documentation": "https://www.home-assistant.io/integrations/overkiz",
+  "documentation": "https://github.com/jaroslawp/ha-overkiz-atlantic-zone-control",
   "issue_tracker": "https://github.com/jaroslawp/ha-overkiz-atlantic-zone-control/issues",
   "integration_type": "hub",
   "iot_class": "local_polling",
   "loggers": ["boto3", "botocore", "pyoverkiz", "s3transfer"],
   "requirements": ["pyoverkiz[nexity]==2.3.2"],
-  "version": "2026.12.2+zonecontrol1",
+  "version": "2026.12.3+zonecontrol1",
   "zeroconf": [
     {
       "name": "gateway*",
