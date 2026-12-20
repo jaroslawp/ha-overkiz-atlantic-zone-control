@@ -1,5 +1,14 @@
 # Overkiz with Atlantic Pass APC Zone Control support (patched copy)
 
+> ## ⚠️ Unofficial, modified build by [@jaroslawp](https://github.com/jaroslawp)
+>
+> This is **not** the Home Assistant Overkiz integration. It is a modified copy of it that replaces the built-in one
+> and adds Atlantic Pass APC Zone Control support. It is maintained by one person for their own installation, shared
+> as is, and is **not supported by Home Assistant or the Overkiz maintainers**: report problems
+> [here](https://github.com/jaroslawp/ha-overkiz-atlantic-zone-control/issues), never in the Home Assistant core
+> tracker. Releases come from `main` (Zone Control only); pre-releases come from `local-patches` (`main` plus two private
+> patches, version `+local1`).
+
 > **Upstream.** The Zone Control support in this copy is proposed to Home Assistant core in five pull requests:
 >
 > - [#198991](https://github.com/home-assistant/core/pull/198991): program selects, comfort / eco temperature numbers
