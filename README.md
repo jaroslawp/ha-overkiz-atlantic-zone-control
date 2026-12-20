@@ -26,7 +26,7 @@
 > Dashboard cards that use it: [jaroslawp/overkiz-atlantic-zone-control-cards](https://github.com/jaroslawp/overkiz-atlantic-zone-control-cards).
 
 A copy of Home Assistant's `overkiz` integration (base: core commit c5af86d, pyoverkiz 2.3.2) with local changes,
-installed as a custom component so it replaces the built-in one. Manifest version `2026.12.2+local1`.
+installed as a custom component so it replaces the built-in one. Manifest version `2026.12.3+local1`.
 
 ## What is added
 
@@ -44,7 +44,7 @@ Atlantic cloud is strictly rate limited: one batched request per action.
 
 ## This branch: `local-patches`
 
-`main` plus two private changes (diff in `patches/2026-12-05-overkiz-local-patches.diff`), version `2026.12.2+local1`:
+`main` plus two private changes (diff in `patches/2026-12-05-overkiz-local-patches.diff`), version `2026.12.3+local1`:
 
 - `entity.py`: ignores the `available` flag reported for a device.
 - `coordinator.py`: re-login change.
