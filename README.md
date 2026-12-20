@@ -6,7 +6,12 @@
 > and adds Atlantic Pass APC Zone Control support. It is maintained by one person for their own installation, shared
 > as is, and is **not supported by Home Assistant or the Overkiz maintainers**: report problems
 > [here](https://github.com/jaroslawp/ha-overkiz-atlantic-zone-control/issues), never in the Home Assistant core
-> tracker. Releases come from `main` (Zone Control only); pre-releases come from `local-patches` (`main` plus two private
+> tracker.
+>
+> **Credit to the original author.** The Overkiz integration was written by
+> [@imicknl](https://github.com/imicknl) and the Home Assistant core contributors; everything here that is not
+> Zone Control support is their work. The manifest lists `@jaroslawp` as code owner only because this copy is
+> maintained here, so that HACS does not attribute my changes to them. Releases come from `main` (Zone Control only); pre-releases come from `local-patches` (`main` plus two private
 > patches, version `+local1`).
 
 > **Upstream.** The Zone Control support in this copy is proposed to Home Assistant core in five pull requests:
@@ -21,7 +26,7 @@
 > Dashboard cards that use it: [jaroslawp/overkiz-atlantic-zone-control-cards](https://github.com/jaroslawp/overkiz-atlantic-zone-control-cards).
 
 A copy of Home Assistant's `overkiz` integration (base: core commit c5af86d, pyoverkiz 2.3.2) with local changes,
-installed as a custom component so it replaces the built-in one. Manifest version `2026.12.1+local1`.
+installed as a custom component so it replaces the built-in one. Manifest version `2026.12.2+local1`.
 
 ## What is added
 
@@ -39,7 +44,7 @@ Atlantic cloud is strictly rate limited: one batched request per action.
 
 ## This branch: `local-patches`
 
-`main` plus two private changes (diff in `patches/2026-12-05-overkiz-local-patches.diff`), version `2026.12.1+local1`:
+`main` plus two private changes (diff in `patches/2026-12-05-overkiz-local-patches.diff`), version `2026.12.2+local1`:
 
 - `entity.py`: ignores the `available` flag reported for a device.
 - `coordinator.py`: re-login change.
