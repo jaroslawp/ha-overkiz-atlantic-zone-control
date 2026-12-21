@@ -118,6 +118,13 @@ set_zone_settings:
     cooling_on:
       selector:
         boolean:
+    mode:
+      selector:
+        select:
+          options: ["schedule", "manual"]
+    manual_temperature:
+      selector:
+        number: {min: 16, max: 27, step: 0.5}
 
 set_system_mode:
   target:

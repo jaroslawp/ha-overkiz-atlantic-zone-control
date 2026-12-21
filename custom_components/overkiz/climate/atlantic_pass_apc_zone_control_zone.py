@@ -550,13 +550,48 @@ class AtlanticPassAPCZoneControlZone(AtlanticPassAPCHeatingZone):
         derogation: bool | None = None,
         heating_on: bool | None = None,
         cooling_on: bool | None = None,
+        mode: str | None = None,
+        manual_temperature: float | None = None,
     ) -> None:
-        """Set the zone's programme, comfort / eco temperatures and override in ONE API call.
+        """Set the zone's programme, comfort / eco temperatures, mode and override in ONE API call.
 
+        mode: "schedule" (follow the time programme) or "manual" (hold manual_temperature until the
+        mode is changed again); heating and cooling are switched together, as in the Cozytouch app.
+        manual_temperature: the manual-mode target, in the controller's current operating mode
+        (heating or cooling); needs the zone in manual mode or mode="manual".
         derogation_temperature starts (or changes) a temporary override at that temperature, in the
         controller's current operating mode (heating or cooling); derogation=False ends it.
         """
         commands = []
+        if mode is not None:
+            if mode not in PRESET_MODES_TO_OVERKIZ:
+                raise ServiceValidationError(f"Unknown mode {mode} (schedule or manual)")
+            # Local patch: real manual mode (manu) vs the time programme (internalScheduling)
+            wanted_mode = PRESET_MODES_TO_OVERKIZ[mode]
+            for state, name in (
+                (OverkizState.IO_PASS_APC_HEATING_MODE, "setPassAPCHeatingMode"),
+                (OverkizState.IO_PASS_APC_COOLING_MODE, "setPassAPCCoolingMode"),
+            ):
+                if self.device.states.get_value(state) != wanted_mode:
+                    commands.append(Command(name=name, parameters=[wanted_mode]))
+        if manual_temperature is not None:
+            in_manual = (
+                mode == PRESET_MANUAL
+                if mode is not None
+                else self.device.states.get_value(OverkizState.IO_PASS_APC_HEATING_MODE)
+                == OverkizCommandParam.MANU
+            )
+            if not in_manual:
+                raise ServiceValidationError(
+                    "manual_temperature needs the zone in manual mode (or mode: manual)"
+                )
+            name, state, low, high = self._target_command("Manual temperature")
+            if not low <= manual_temperature <= high:
+                raise ServiceValidationError(
+                    f"Manual temperature {manual_temperature} is outside {low}-{high}"
+                )
+            if self.device.states.get_value(state) != float(manual_temperature):
+                commands.append(Command(name=name, parameters=[float(manual_temperature)]))
         if program is not None:
             if program not in (1, 2, 3, 4):
                 raise ServiceValidationError(f"Unknown time programme {program}")
@@ -578,33 +613,17 @@ class AtlanticPassAPCZoneControlZone(AtlanticPassAPCHeatingZone):
                 raise ServiceValidationError(f"{name}: {value} is outside {low}-{high}")
             commands.append(Command(name=name, parameters=[float(value)]))
         if derogation_temperature is not None:
-            if self.zone_control_hvac_action == HVACAction.COOLING:
-                name = "setCoolingTargetTemperature"
-                low = cast(float, self.device.states.get_value(
-                    OverkizState.CORE_MINIMUM_COOLING_TARGET_TEMPERATURE) or 18.0)
-                high = cast(float, self.device.states.get_value(
-                    OverkizState.CORE_MAXIMUM_COOLING_TARGET_TEMPERATURE) or 27.0)
-            elif self.zone_control_hvac_action == HVACAction.HEATING:
-                name = "setHeatingTargetTemperature"
-                low = cast(float, self.device.states.get_value(
-                    OverkizState.CORE_MINIMUM_HEATING_TARGET_TEMPERATURE) or 16.0)
-                high = cast(float, self.device.states.get_value(
-                    OverkizState.CORE_MAXIMUM_HEATING_TARGET_TEMPERATURE) or 24.0)
-            else:
+            if manual_temperature is not None:
                 raise ServiceValidationError(
-                    "An override needs the zone control in heating or cooling mode"
+                    "Give either manual_temperature or derogation_temperature, not both"
                 )
+            name, state, low, high = self._target_command("An override")
             if not low <= derogation_temperature <= high:
                 raise ServiceValidationError(
                     f"Override {derogation_temperature} is outside {low}-{high}"
                 )
             # The controller rejects a whole batch (DEVICE_DEFECT) when a command does not
             # change anything (seen 2026-12-18), so only send what differs.
-            state = (
-                "core:CoolingTargetTemperatureState"
-                if name == "setCoolingTargetTemperature"
-                else "core:HeatingTargetTemperatureState"
-            )
             derogation_on = (
                 self.device.states.get_value("core:DerogationOnOffState")
                 == OverkizCommandParam.ON
@@ -639,6 +658,30 @@ class AtlanticPassAPCZoneControlZone(AtlanticPassAPCHeatingZone):
             return
         commands.append(Command(name="advancedRefresh", parameters=["normal"]))
         await self.executor.async_execute_commands(commands)
+
+    def _target_command(self, what: str) -> tuple[str, str, float, float]:
+        """Command, state and limits of the zone's target in the current operating mode."""
+        if self.zone_control_hvac_action == HVACAction.COOLING:
+            return (
+                "setCoolingTargetTemperature",
+                "core:CoolingTargetTemperatureState",
+                cast(float, self.device.states.get_value(
+                    OverkizState.CORE_MINIMUM_COOLING_TARGET_TEMPERATURE) or 18.0),
+                cast(float, self.device.states.get_value(
+                    OverkizState.CORE_MAXIMUM_COOLING_TARGET_TEMPERATURE) or 27.0),
+            )
+        if self.zone_control_hvac_action == HVACAction.HEATING:
+            return (
+                "setHeatingTargetTemperature",
+                "core:HeatingTargetTemperatureState",
+                cast(float, self.device.states.get_value(
+                    OverkizState.CORE_MINIMUM_HEATING_TARGET_TEMPERATURE) or 16.0),
+                cast(float, self.device.states.get_value(
+                    OverkizState.CORE_MAXIMUM_HEATING_TARGET_TEMPERATURE) or 24.0),
+            )
+        raise ServiceValidationError(
+            f"{what} needs the zone control in heating or cooling mode"
+        )
 
     async def async_set_zone_temperatures(
         self,

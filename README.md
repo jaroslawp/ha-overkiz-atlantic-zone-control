@@ -38,6 +38,10 @@ installed as a custom component so it replaces the built-in one. Manifest versio
   override).
 - Actions: `overkiz.get_time_programs`, `overkiz.set_time_program`, `overkiz.set_zone_settings`, `overkiz.set_absence`,
   `overkiz.cancel_absence`, `overkiz.set_system_mode`, and the older `set_active_time_program` / `set_zone_temperatures`.
+- Zone modes in `overkiz.set_zone_settings`: `mode: schedule | manual` (the controller's `internalScheduling` / `manu`,
+  heating and cooling together) with `manual_temperature` (held until the mode changes), separate from the temporary
+  override (`derogation_temperature`, `derogation: false` ends it) and from `heating_on` / `cooling_on` (off). The
+  zone's `heating_mode` / `cooling_mode` attributes and the `schedule` / `manual` preset show the mode.
 
 The controller rejects a whole batch when one command changes nothing, so the actions send only what differs. The
 Atlantic cloud is strictly rate limited: one batched request per action.
