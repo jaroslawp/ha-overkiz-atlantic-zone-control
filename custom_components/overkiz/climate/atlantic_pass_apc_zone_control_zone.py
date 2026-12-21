@@ -39,11 +39,13 @@ PRESET_MODES_TO_OVERKIZ = {v: k for k, v in OVERKIZ_MODE_TO_PRESET_MODES.items()
 # Local patch: after a change of its mode or override the zone reports its profile and
 # current target late or not at all (seen 2026-12-21: still "manu" / the override's 21.0
 # minutes after going back to the schedule). Ask for them once, after the last change.
+# The zone's own refresh commands complete but change nothing (2026-12-21: an override
+# shown in the Cozytouch app stayed "eco" in HA); the zone control's per-zone refresh works.
 TARGET_REFRESH_DELAY = timedelta(seconds=60)
 TARGET_REFRESH_COMMANDS = (
-    "refreshTargetTemperature",
-    "refreshPassAPCHeatingProfile",
-    "refreshPassAPCCoolingProfile",
+    "refreshZonesTargetTemperature",
+    "refreshZonesPassAPCHeatingProfile",
+    "refreshZonesPassAPCCoolingProfile",
 )
 TARGET_CHANGING_COMMANDS = {
     "setPassAPCHeatingMode",
@@ -696,17 +698,19 @@ class AtlanticPassAPCZoneControlZone(AtlanticPassAPCHeatingZone):
         )
 
     async def _async_refresh_target(self, _: datetime) -> None:
-        """Ask the zone for its current target and profiles (one request)."""
+        """Ask the zone control for the targets and profiles of its zones (one request)."""
         self._cancel_target_refresh = None
+        if (executor := self.zone_control_executor) is None:
+            return
         commands = [
             Command(name=name)
             for name in TARGET_REFRESH_COMMANDS
-            if self.device.supports_command(name)
+            if executor.device.supports_command(name)
         ]
         if not commands:
             return
         try:
-            await self.executor.async_execute_commands(commands)
+            await executor.async_execute_commands(commands)
         except HomeAssistantError as err:
             LOGGER.debug("Refresh of the target of %s failed: %s", self.entity_id, err)
 
