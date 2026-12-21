@@ -50,7 +50,7 @@ installed as a custom component so it replaces the built-in one. Manifest versio
 The controller rejects a whole batch when one command changes nothing, so the actions send only what differs. The Zone
 Control actions wait (up to 30 s) for the device's answer to their execution and fail with "Rejected by the heating:
 <command>: <reason>" when the device rejects it (the cloud accepts every request at once; the result only comes in
-the event stream). A zone's profile and current target are refreshed once, 60 s after its last change. The
+the event stream). A zone's profile and current target are refreshed through the zone control once, 60 s after the last change of any zone setting (one planned refresh per zone control, shared by the zone actions, the system mode and the zone switches, selects and numbers, as in the upstream pull requests). The
 Atlantic cloud is strictly rate limited: one batched request per action.
 
 ## This branch: `local-patches`
