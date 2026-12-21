@@ -1,6 +1,7 @@
 """Support for Atlantic Pass APC Heating Control."""
 
 from asyncio import sleep
+from datetime import datetime, timedelta
 from typing import Any, cast, override
 
 from propcache.api import cached_property
@@ -16,8 +17,11 @@ from homeassistant.components.climate import (
     HVACMode,
 )
 from homeassistant.const import ATTR_TEMPERATURE, PRECISION_HALVES
-from homeassistant.exceptions import ServiceValidationError
+from homeassistant.core import CALLBACK_TYPE
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
+from homeassistant.helpers.event import async_call_later
 
+from ..const import LOGGER
 from ..coordinator import OverkizDataUpdateCoordinator
 from ..executor import OverkizExecutor
 from .atlantic_pass_apc_heating_zone import AtlanticPassAPCHeatingZone
@@ -31,6 +35,27 @@ OVERKIZ_MODE_TO_PRESET_MODES: dict[str, str] = {
 }
 
 PRESET_MODES_TO_OVERKIZ = {v: k for k, v in OVERKIZ_MODE_TO_PRESET_MODES.items()}
+
+# Local patch: after a change of its mode or override the zone reports its profile and
+# current target late or not at all (seen 2026-12-21: still "manu" / the override's 21.0
+# minutes after going back to the schedule). Ask for them once, after the last change.
+TARGET_REFRESH_DELAY = timedelta(seconds=60)
+TARGET_REFRESH_COMMANDS = (
+    "refreshTargetTemperature",
+    "refreshPassAPCHeatingProfile",
+    "refreshPassAPCCoolingProfile",
+)
+TARGET_CHANGING_COMMANDS = {
+    "setPassAPCHeatingMode",
+    "setPassAPCCoolingMode",
+    "setHeatingTargetTemperature",
+    "setCoolingTargetTemperature",
+    "setDerogationOnOffState",
+    "setHeatingOnOffState",
+    "setCoolingOnOffState",
+    "setActiveHeatingTimeProgram",
+    "setActiveCoolingTimeProgram",
+}
 
 # Maps the HVAC current ZoneControl system operating mode.
 OVERKIZ_TO_HVAC_ACTION: dict[str, HVACAction] = {
@@ -656,8 +681,42 @@ class AtlanticPassAPCZoneControlZone(AtlanticPassAPCHeatingZone):
                 commands.append(Command(name=name, parameters=[target]))
         if not commands:
             return
+        changes_target = any(c.name in TARGET_CHANGING_COMMANDS for c in commands)
         commands.append(Command(name="advancedRefresh", parameters=["normal"]))
         await self.executor.async_execute_commands(commands)
+        if changes_target:
+            self._plan_target_refresh()
+
+    def _plan_target_refresh(self) -> None:
+        """Plan one refresh of the zone's profile and target, after its last change."""
+        if cancel := getattr(self, "_cancel_target_refresh", None):
+            cancel()
+        self._cancel_target_refresh: CALLBACK_TYPE | None = async_call_later(
+            self.hass, TARGET_REFRESH_DELAY, self._async_refresh_target
+        )
+
+    async def _async_refresh_target(self, _: datetime) -> None:
+        """Ask the zone for its current target and profiles (one request)."""
+        self._cancel_target_refresh = None
+        commands = [
+            Command(name=name)
+            for name in TARGET_REFRESH_COMMANDS
+            if self.device.supports_command(name)
+        ]
+        if not commands:
+            return
+        try:
+            await self.executor.async_execute_commands(commands)
+        except HomeAssistantError as err:
+            LOGGER.debug("Refresh of the target of %s failed: %s", self.entity_id, err)
+
+    @override
+    async def async_will_remove_from_hass(self) -> None:
+        """Cancel a planned refresh of the target."""
+        if cancel := getattr(self, "_cancel_target_refresh", None):
+            cancel()
+            self._cancel_target_refresh = None
+        await super().async_will_remove_from_hass()
 
     def _target_command(self, what: str) -> tuple[str, str, float, float]:
         """Command, state and limits of the zone's target in the current operating mode."""
