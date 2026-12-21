@@ -173,6 +173,8 @@ def async_setup_services(hass: HomeAssistant) -> None:
             probatio.Optional("derogation"): bool,
             probatio.Optional("heating_on"): bool,
             probatio.Optional("cooling_on"): bool,
+            probatio.Optional("mode"): probatio.In(["schedule", "manual"]),
+            probatio.Optional("manual_temperature"): probatio.Coerce(float),
         },
         func="async_set_zone_settings",
     )
