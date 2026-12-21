@@ -432,6 +432,7 @@ class AtlanticPassAPCZoneControl(OverkizEntity, ClimateEntity):
         values = {state: self.device.states.get_value(state) for state in changes}
         exec_id = await self.executor.async_execute_commands([*changes.values()])
         self._absence_change = AbsenceChange(exec_id, values)
+        await self.executor.async_wait_for_execution(exec_id)
 
     def _is_absence_change_pending(self) -> bool:
         """Return if the last change of the absence is not reported yet."""
@@ -498,8 +499,10 @@ class AtlanticPassAPCZoneControl(OverkizEntity, ClimateEntity):
         if op != want_op:
             commands.append(Command(name="setPassAPCOperatingMode", parameters=[want_op]))
         if commands:
-            await self.executor.async_execute_commands(commands)
-            self._plan_zones_refresh()
+            try:
+                await self.executor.async_execute_commands_confirmed(commands)
+            finally:
+                self._plan_zones_refresh()
 
     # --- Time programmes as on the core branch overkiz-zone-control-time-programs
 
@@ -584,6 +587,8 @@ class AtlanticPassAPCZoneControl(OverkizEntity, ClimateEntity):
                 ]
             )
             self._time_program_changes[program] = TimeProgramChange(exec_id, sent)
+        # Local patch: report a rejection by the device to the caller
+        await self.executor.async_wait_for_execution(exec_id)
 
     def _get_time_program_change(self, program: int) -> TimeProgramChange | None:
         """Return the last change of a time program when it is not reported yet."""

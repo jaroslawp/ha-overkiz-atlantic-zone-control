@@ -685,9 +685,12 @@ class AtlanticPassAPCZoneControlZone(AtlanticPassAPCHeatingZone):
             return
         changes_target = any(c.name in TARGET_CHANGING_COMMANDS for c in commands)
         commands.append(Command(name="advancedRefresh", parameters=["normal"]))
-        await self.executor.async_execute_commands(commands)
-        if changes_target:
-            self._plan_target_refresh()
+        try:
+            await self.executor.async_execute_commands_confirmed(commands)
+        finally:
+            # also after a rejection: part of the batch may have been applied
+            if changes_target:
+                self._plan_target_refresh()
 
     def _plan_target_refresh(self) -> None:
         """Plan one refresh of the zone's profile and target, after its last change."""

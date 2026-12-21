@@ -18,7 +18,7 @@
   "iot_class": "local_polling",
   "loggers": ["boto3", "botocore", "pyoverkiz", "s3transfer"],
   "requirements": ["pyoverkiz[nexity]==2.3.2"],
-  "version": "2026.12.3+local4",
+  "version": "2026.12.3+local5",
   "zeroconf": [
     {
       "name": "gateway*",
