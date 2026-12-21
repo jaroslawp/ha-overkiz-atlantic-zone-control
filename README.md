@@ -23,6 +23,10 @@
 > - [#199112](https://github.com/home-assistant/core/pull/199112): absence actions
 >
 > This copy carries all of it at once, plus a few extras, and is meant for the time until they are merged and released.
+> More pull requests will follow once these five are reviewed, for the extras that are not proposed yet: the
+> `set_zone_settings` action (a zone's settings in one execution), the zone mode (schedule / manual) as one execution,
+> and entities for what the zone attributes show today (zone mode, profile, error code). `set_system_mode` and the
+> attributes themselves stay in this copy only: upstream, the HVAC mode change of #199004 and entities cover them.
 > Dashboard cards that use it: [jaroslawp/overkiz-atlantic-zone-control-cards](https://github.com/jaroslawp/overkiz-atlantic-zone-control-cards).
 
 A copy of Home Assistant's `overkiz` integration (base: core commit c5af86d, pyoverkiz 2.3.2) with local changes,
