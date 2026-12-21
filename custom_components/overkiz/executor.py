@@ -1,5 +1,6 @@
 """Class for helpers and communication with the OverKiz API."""
 
+import asyncio
 from typing import Any
 
 from aiohttp import ClientConnectorError, ServerDisconnectedError
@@ -9,7 +10,11 @@ from pyoverkiz.models import Action, Command, Device, StateDefinition
 
 from homeassistant.exceptions import HomeAssistantError
 
+from .const import LOGGER
 from .coordinator import OverkizDataUpdateCoordinator
+
+# Local patch: how long an action waits for the device's answer to its execution
+EXECUTION_RESULT_TIMEOUT = 30
 
 
 class OverkizExecutor:
@@ -74,6 +79,39 @@ class OverkizExecutor:
             raise HomeAssistantError("Failed to connect") from exception
 
         self.coordinator.async_execution_started(exec_id, actions)
+        return exec_id
+
+    async def async_wait_for_execution(
+        self, exec_id: str | None, timeout: float = EXECUTION_RESULT_TIMEOUT
+    ) -> None:
+        """Wait for the device's answer to an execution; raise if it failed.
+
+        Local patch: the cloud accepts an execution at once and the device runs it
+        seconds later, so a rejected command (e.g. DATA_TRANSPORT_SERVICE_ERROR) only
+        shows in the event stream. Without an answer in time this returns quietly.
+        """
+        if exec_id is None:
+            return
+        coordinator = self.coordinator
+        if exec_id in coordinator.executions:
+            waiter = coordinator.execution_waiters.setdefault(
+                exec_id, asyncio.get_running_loop().create_future()
+            )
+            try:
+                await asyncio.wait_for(asyncio.shield(waiter), timeout)
+            except TimeoutError:
+                coordinator.execution_waiters.pop(exec_id, None)
+                LOGGER.debug("No result for execution %s within %s s", exec_id, timeout)
+                return
+        if exec_id in coordinator.execution_failures:
+            raise HomeAssistantError(
+                f"Rejected by the heating: {coordinator.execution_failures[exec_id]}"
+            )
+
+    async def async_execute_commands_confirmed(self, commands: list[Command]) -> str | None:
+        """Execute a batch and wait for the device's answer (raise if it failed)."""
+        exec_id = await self.async_execute_commands(commands)
+        await self.async_wait_for_execution(exec_id)
         return exec_id
 
     async def async_cancel_command(

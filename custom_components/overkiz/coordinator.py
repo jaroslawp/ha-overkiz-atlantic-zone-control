@@ -1,5 +1,6 @@
 """Helpers to help coordinate updates."""
 
+import asyncio
 from collections import deque
 from collections.abc import Callable, Coroutine
 from dataclasses import dataclass
@@ -108,6 +109,10 @@ class OverkizDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Device]]):
         self.executions: dict[str, set[OverkizDeviceCommand]] = {}
         # The last executions that failed: their commands changed nothing
         self.failed_executions: deque[str] = deque(maxlen=FAILED_EXECUTIONS_KEPT)
+        # Local patch: why they failed ("setDerogationOnOffState: DATA_TRANSPORT_SERVICE_ERROR"),
+        # and the callers waiting for the result of an execution (see async_wait_for_execution)
+        self.execution_failures: dict[str, str] = {}
+        self.execution_waiters: dict[str, asyncio.Future[bool]] = {}
         # A gateway reports its devices' states from cache while it is
         # unreachable, so nothing in the device payload reveals the outage.
         self.unreachable_gateways: set[str] = {
@@ -352,5 +357,20 @@ async def on_execution_state_changed(
         ExecutionState.FAILED,
     ]:
         del coordinator.executions[event.exec_id]
-        if event.new_state == ExecutionState.FAILED:
+        failed = event.new_state == ExecutionState.FAILED
+        if failed:
             coordinator.failed_executions.append(event.exec_id)
+            # Local patch: keep the reason for a caller that waits for the result
+            reasons = [
+                f"{cmd.get('command') or cmd.get('commandName') or '?'}: "
+                f"{cmd.get('failureType') or cmd.get('failure_type') or event.failure_type}"
+                for cmd in (event.failed_commands or [])
+                if isinstance(cmd, dict)
+            ]
+            coordinator.execution_failures[event.exec_id] = (
+                "; ".join(reasons) or event.failure_type or "unknown failure"
+            )
+            while len(coordinator.execution_failures) > FAILED_EXECUTIONS_KEPT:
+                del coordinator.execution_failures[next(iter(coordinator.execution_failures))]
+        if (waiter := coordinator.execution_waiters.pop(event.exec_id, None)) and not waiter.done():
+            waiter.set_result(not failed)
