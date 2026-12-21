@@ -15,14 +15,12 @@ from homeassistant.components.climate import (
     HVACMode,
 )
 from homeassistant.const import UnitOfTemperature
-from homeassistant.core import CALLBACK_TYPE, callback
-from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
-from homeassistant.helpers.event import async_call_later
+from homeassistant.core import callback
+from homeassistant.exceptions import ServiceValidationError
 from homeassistant.util import dt as dt_util
 
 from ..const import (
     DOMAIN,
-    LOGGER,
     TIME_PROGRAM_DAYS,
     TIME_PROGRAM_PERIODS_PER_DAY,
     TIME_PROGRAM_STATES,
@@ -48,7 +46,6 @@ STATE_TO_COMMAND: dict[OverkizState, OverkizCommand] = {
 }
 
 # Local patch: sent once after a system mode change, see _plan_zones_refresh
-ZONES_REFRESH_DELAY = timedelta(seconds=60)
 ZONES_REFRESH_COMMANDS = (
     "refreshZonesTargetTemperature",
     "refreshZonesPassAPCHeatingProfile",
@@ -135,7 +132,6 @@ class AtlanticPassAPCZoneControl(OverkizEntity, ClimateEntity):
         self._time_program_lock = asyncio.Lock()
 
         # Local patch: the refresh of the zones planned after a system mode change
-        self._cancel_zones_refresh: CALLBACK_TYPE | None = None
 
         self._attr_hvac_modes = [*HVAC_MODE_TO_OVERKIZ]
 
@@ -247,38 +243,14 @@ class AtlanticPassAPCZoneControl(OverkizEntity, ClimateEntity):
     # --- Local patch: after a system mode change the zones report their target late
     # or not at all (seen 2026-12-19: 100 s after "drying" the zones reported their
     # cooling targets, 30 s after the system was back in heating, and kept them).
-    # Ask for them once, ZONES_REFRESH_DELAY after the last mode change.
+    # Ask for them once, 60 s after the last change (PLANNED_REFRESH_DELAY).
 
     def _plan_zones_refresh(self) -> None:
-        """Plan one refresh of what the zones report, after the last mode change."""
-        if self._cancel_zones_refresh:
-            self._cancel_zones_refresh()
-        self._cancel_zones_refresh = async_call_later(
-            self.hass, ZONES_REFRESH_DELAY, self._async_refresh_zones
-        )
+        """Plan one refresh of what the zones report, after the last change.
 
-    async def _async_refresh_zones(self, _: datetime) -> None:
-        """Ask the zone control for the targets and profiles of its zones."""
-        self._cancel_zones_refresh = None
-        commands = [
-            Command(name=name)
-            for name in ZONES_REFRESH_COMMANDS
-            if self.device.supports_command(name)
-        ]
-        if not commands:
-            return
-        try:
-            await self.executor.async_execute_commands(commands)
-        except HomeAssistantError as err:
-            LOGGER.debug("Refresh of the zones of %s failed: %s", self.entity_id, err)
-
-    @override
-    async def async_will_remove_from_hass(self) -> None:
-        """Cancel a planned refresh of the zones."""
-        if self._cancel_zones_refresh:
-            self._cancel_zones_refresh()
-            self._cancel_zones_refresh = None
-        await super().async_will_remove_from_hass()
+        Shared with the zones' entities: one planned refresh per zone control.
+        """
+        self.executor.async_plan_refresh(ZONES_REFRESH_COMMANDS)
 
     # --- Local patch: time programmes -------------------------------------------------
 
